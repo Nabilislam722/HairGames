@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ethers } from "ethers";
 import { useAccount } from "wagmi";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 
@@ -36,7 +35,6 @@ import {
   shouldBurnBacklog,
 } from "./lib/pop";
 import { createScene } from "./lib/render/scene";
-import { proofOfPatienceAbi, HEMI_EXPLORER_URL } from "./lib/chain";
 import { AudioPanel } from "./components/AudioPanel";
 import {
   DEFAULT_AUDIO_SETTINGS,
@@ -50,10 +48,14 @@ import { ProducerRack } from "./components/ProducerRack";
 import { ShowHeader } from "./components/ShowHeader";
 import { AttractOverlay, ResultOverlay } from "./components/StageOverlays";
 import { ThumbBar } from "./components/ThumbBar";
-import { hpForScore } from "@/lib/hp";
+import { friendlyHubError, useHubRun } from "@/lib/hub";
+import { hubStepLabel } from "@/components/arena/HubPlay";
 
-const CONTRACT_ADDRESS = "0x760d91401Afb3499cf1BD0256b30485BDa40728C";
-const GAME_COST_ETH = "0.000008";
+// On HairGames Hub V2 (lib/hub.js): every round starts a run on the hub, and its result is checked by the
+// server (the plausibility rules in backend/services/reportedGames.js) and saved. It pays no HP of its
+// own: it counts toward daily tasks.
+const SESSION_PATH = "/api/hub/game/proof_of_patience/session";
+const VERIFY_PATH = "/api/hub/game/proof_of_patience/verify";
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3000";
 
 const STEP = SIM_STEP;
@@ -80,42 +82,6 @@ const HUD_INTERVAL = IS_MOBILE ? 0.25 : 0.08;
 
 function pickInitialQuality() {
   return IS_MOBILE ? "low" : "high";
-}
-
-function isActiveRunError(err) {
-  const text = `${err?.reason ?? ""} ${err?.shortMessage ?? ""} ${err?.message ?? ""}`.toLowerCase();
-  return text.includes("run already in progress");
-}
-
-// Resilient Fetch Wrapper to handle silent drops on mobile networks
-async function fetchWithRetry(url, options, maxRetries = 3, timeoutMs = 12000) {
-  let lastError;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(url, { ...options, signal: controller.signal });
-      clearTimeout(timeoutId);
-      
-      // Treat 5xx server errors as retriable network glitches
-      if (!res.ok && res.status >= 500) {
-        throw new Error(`Server returned ${res.status}`);
-      }
-      return res;
-    } catch (err) {
-      clearTimeout(timeoutId);
-      lastError = err;
-      if (attempt < maxRetries) {
-        // Wait 1 second before retrying to let the network stabilize
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-      }
-    }
-  }
-  // If we exhaust all 3 retries, throw the final error
-  if (lastError?.name === 'AbortError') {
-    throw new Error("Server took too long to respond. Connection may be dropped.");
-  }
-  throw lastError;
 }
 
 function createGame(phase = "idle") {
@@ -265,7 +231,7 @@ function scaled(game, amount) {
 
 function syncHud(game) {
   return {
-    score: hpForScore("proof_of_patience", scaled(game, game.score)),
+    score: scaled(game, game.score),
     time: Math.max(0, ROUND_SECONDS - game.elapsed),
     backlog: game.backlog,
     combo: game.combo,
@@ -475,26 +441,6 @@ function updateGame(game, dt, scene) {
   }
 }
 
-async function syncPointsToBackend(wallet, txHash, score) {
-  // Utilizing fetchWithRetry to ensure points sync isn't lost to drops
-  const res = await fetchWithRetry(`${API_BASE}/api/points/add`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      wallet,
-      txHash,
-      score,
-      gameId: "proof_of_patience",
-    }),
-  });
-
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.error || "Failed to record points on server.");
-  }
-  return await res.json();
-}
-
 export default function ProofOfPatience() {
   const canvasRef = useRef(null);
   const sceneRef = useRef(null);
@@ -521,7 +467,7 @@ export default function ProofOfPatience() {
   const audioRef = useRef(DEFAULT_AUDIO_SETTINGS);
   const controlsRef = useRef({ left: false, right: false, fire: false });
   const assistRef = useRef(IS_MOBILE);
-  const lastSubmissionRef = useRef(null);
+  const saveStartedRef = useRef(false); // a retry picks the save up where it stopped
   const dragRef = useRef(null);
   
   const [phase, setPhase] = useState("idle");
@@ -532,10 +478,12 @@ export default function ProofOfPatience() {
 
   const [chainStatus, setChainStatus] = useState("idle");
   const [chainError, setChainError] = useState(null);
-  const [txHash, setTxHash] = useState(null);
 
   const { isConnected } = useAccount();
   const { openConnectModal } = useConnectModal();
+  const hub = useHubRun("proof_of_patience");
+  const hubRef = useRef(hub); // a new object every render; callbacks read the latest through this
+  hubRef.current = hub;
 
   const closeMix = useCallback(() => setShowMix(false), []);
   const closeBrief = useCallback(() => setShowHow(false), []);
@@ -561,144 +509,58 @@ export default function ProofOfPatience() {
     setPhase("playing");
   }, []);
 
-  const submitResult = useCallback(async (result) => {
-    const provider = new ethers.BrowserProvider(window.ethereum);
-    const signer = await provider.getSigner();
-    const player = await signer.getAddress();
-
-    try {
-      // Swapped to fetchWithRetry with up to 3 automatic attempts
-      const res = await fetchWithRetry(`${API_BASE}/api/proof-of-patience/signature`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ player, ...result }),
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "Score could not be verified by the server.");
-      }
-      
-      const { nonce, signature } = await res.json();
-      lastSubmissionRef.current = { result, nonce, signature, txHash: null };
-
-      const contract = new ethers.Contract(CONTRACT_ADDRESS, proofOfPatienceAbi, signer);
-      
-      const tx = await contract.submitScore(
-        result.score,
-        result.survivalSeconds,
-        result.answered,
-        result.shots,
-        result.hits,
-        nonce,
-        signature,
-        { value: ethers.parseEther(GAME_COST_ETH) },
-      );
-      
-      setTxHash(tx.hash);
-      lastSubmissionRef.current.txHash = tx.hash;
-      
-      await tx.wait();
-      await syncPointsToBackend(player, tx.hash, result.score);
-
-    } catch (err) {
-      // Automatically triggers the fallback UI if all retries fail
-      throw err;
-    }
-  }, []);
-
   const requestStart = useCallback(async () => {
     setChainError(null);
-    setTxHash(null);
-    lastSubmissionRef.current = null;
     setChainStatus("starting");
     try {
-      if (!window.ethereum) throw new Error("No crypto wallet found. Please install Rabby or MetaMask.");
       if (!isConnected) {
         openConnectModal?.();
         setChainStatus("idle");
         return;
       }
-
-      const provider = new ethers.BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const contract = new ethers.Contract(CONTRACT_ADDRESS, proofOfPatienceAbi, signer);
-
-      try {
-        const tx = await contract.startRun();
-        await tx.wait();
-      } catch (err) {
-        if (!isActiveRunError(err)) throw err;
-        setChainStatus("clearing");
-        // Clear session also uses retry logic in submitResult implicitly now!
-        await submitResult({ score: 0, survivalSeconds: 0, answered: 0, shots: 0, hits: 0 });
-        lastSubmissionRef.current = null;
-        setTxHash(null);
-        const retryTx = await contract.startRun();
-        await retryTx.wait();
-      }
-
+      await hubRef.current.start({ params: 0, sessionPath: SESSION_PATH });
+      hubRef.current.dismissStart();
+      saveStartedRef.current = false;
       setChainStatus("playing");
       startGame();
     } catch (err) {
       console.error("Start run failed:", err);
-      setChainError(err.reason || err.message || "Could not start the run.");
+      hubRef.current.dismissStart();
+      setChainError(friendlyHubError(err));
       setChainStatus("error");
     }
-  }, [isConnected, openConnectModal, startGame, submitResult]);
+  }, [isConnected, openConnectModal, startGame]);
 
   const finishRun = useCallback(async (result) => {
     setChainStatus("submitting");
     setChainError(null);
     try {
-      await submitResult(result);
+      saveStartedRef.current = true;
+      await hubRef.current.save({ verifyPath: VERIFY_PATH, body: { result } });
+      hubRef.current.dismissSave();
       setChainStatus("completed");
     } catch (err) {
-      console.error("Submit score failed:", err);
-      setChainError(err.reason || err.message || "Could not submit your score.");
-      setChainStatus(lastSubmissionRef.current ? "submitFailed" : "error");
+      console.error("Saving the result failed:", err);
+      setChainError(friendlyHubError(err));
+      setChainStatus("submitFailed");
     }
-  }, [submitResult]);
+  }, []);
 
   const retrySubmit = useCallback(async () => {
-    if (!lastSubmissionRef.current) {
-      setChainError("Nothing to retry — please start a new run.");
+    if (!saveStartedRef.current) {
+      setChainError("Nothing to retry. Start a new round.");
       setChainStatus("error");
       return;
     }
     setChainStatus("submitting");
     setChainError(null);
     try {
-      const { result, nonce, signature, txHash: existingTxHash } = lastSubmissionRef.current;
-      const provider = new ethers.BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const player = await signer.getAddress();
-
-      let finalHash = existingTxHash;
-
-      if (!finalHash) {
-        const contract = new ethers.Contract(CONTRACT_ADDRESS, proofOfPatienceAbi, signer);
-        const tx = await contract.submitScore(
-          result.score,
-          result.survivalSeconds,
-          result.answered,
-          result.shots,
-          result.hits,
-          nonce,
-          signature,
-          { value: ethers.parseEther(GAME_COST_ETH) },
-        );
-        setTxHash(tx.hash);
-        lastSubmissionRef.current.txHash = tx.hash;
-        await tx.wait();
-        finalHash = tx.hash;
-      }
-
-      await syncPointsToBackend(player, finalHash, result.score);
+      await hubRef.current.retrySave();
+      hubRef.current.dismissSave();
       setChainStatus("completed");
     } catch (err) {
-      console.error("Retry submit failed:", err);
-      setChainError(err.reason || err.message || "Submission failed again.");
+      console.error("Retrying the save failed:", err);
+      setChainError(friendlyHubError(err));
       setChainStatus("submitFailed");
     }
   }, []);
@@ -895,7 +757,7 @@ export default function ProofOfPatience() {
         const next = frameRef.current;
         next.phase = game.phase;
         next.elapsed = game.elapsed;
-        next.score = hpForScore("proof_of_patience", scaled(game, game.score));
+        next.score = scaled(game, game.score);
         next.combo = game.combo;
         next.backlog = game.backlog;
         next.answered = game.answered;
@@ -969,7 +831,7 @@ export default function ProofOfPatience() {
   const nextLetter = LETTERS[hud.ammoIndex];
   const queueHasRoom = hud.backlog < MAX_BACKLOG - 2;
   const live = phase === "playing";
-  const chainBusy = chainStatus === "starting" || chainStatus === "clearing" || chainStatus === "submitting";
+  const chainBusy = chainStatus === "starting" || chainStatus === "submitting";
   
   const holdAnswer = () => {
     controlsRef.current.fire = true;
@@ -1037,15 +899,12 @@ export default function ProofOfPatience() {
 
           {chainStatus === "starting" && (
             <div className="stage-overlay is-chain-pending" role="status" aria-live="polite">
-              <p className="overlay-eyebrow">OPENING SESSION ON-CHAIN…</p>
-              <h2 className="overlay-title">Confirm the transaction<em>in your wallet.</em></h2>
-            </div>
-          )}
-
-          {chainStatus === "clearing" && (
-            <div className="stage-overlay is-chain-pending" role="status" aria-live="polite">
-              <p className="overlay-eyebrow">CLEARING AN UNFINISHED SESSION…</p>
-              <h2 className="overlay-title">One extra confirmation<em>then you're back in.</em></h2>
+              <p className="overlay-eyebrow">{(hubStepLabel("start", hub.starting) || "Starting the round").toUpperCase()}…</p>
+              {hub.starting?.mode === "wallet" ? (
+                <h2 className="overlay-title">Confirm the transaction<em>in your wallet.</em></h2>
+              ) : (
+                <h2 className="overlay-title">Starting the round<em>with your session key.</em></h2>
+              )}
             </div>
           )}
 
@@ -1064,17 +923,17 @@ export default function ProofOfPatience() {
 
               {chainStatus === "submitting" && (
                 <div className="stage-overlay is-chain-pending" role="status" aria-live="polite">
-                  <p className="overlay-eyebrow">SUBMITTING RESULT & SYNCING POINTS…</p>
+                  <p className="overlay-eyebrow">{(hubStepLabel("save", hub.saving) || "Saving your result").toUpperCase()}…</p>
                 </div>
               )}
 
               {(chainStatus === "error" || chainStatus === "submitFailed") && (
                 <div className="stage-overlay is-chain-error" role="alert">
-                  <p className="overlay-eyebrow">TRANSACTION FAILED</p>
+                  <p className="overlay-eyebrow">{chainStatus === "submitFailed" ? "COULDN'T SAVE YOUR RESULT" : "COULDN'T START THE ROUND"}</p>
                   <p className="overlay-lede">{chainError}</p>
                   <div className="result-actions">
                     <button type="button" className="ghost-button" onClick={() => setChainStatus("completed")}>
-                      CONTINUE WITHOUT SUBMITTING
+                      CONTINUE WITHOUT SAVING
                     </button>
                     <button
                       type="button"
@@ -1087,12 +946,8 @@ export default function ProofOfPatience() {
                 </div>
               )}
 
-              {chainStatus === "completed" && txHash && (
-                <p className="overlay-meta">
-                  <a href={`${HEMI_EXPLORER_URL}/tx/${txHash}`} target="_blank" rel="noreferrer">
-                    TX: {txHash.slice(0, 10)}…{txHash.slice(-8)}
-                  </a>
-                </p>
+              {chainStatus === "completed" && (
+                <p className="overlay-meta">SAVED ON CHAIN · COUNTS TOWARD YOUR DAILY TASKS</p>
               )}
             </>
           )}

@@ -1,236 +1,163 @@
-import { useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "wouter";
-import { Button } from "@/components/ui/button";
-import { hpForScore } from "@/lib/hp";
 import { ArrowLeft, Loader2, AlertCircle } from "lucide-react";
-import { useAccount, useWriteContract, useWaitForTransactionReceipt } from 'wagmi';
-import { parseEther } from "viem";
+import { useAccount } from "wagmi";
+import { ConnectButton } from "@rainbow-me/rainbowkit";
+import { Button } from "@/components/ui/button";
+import { HUB_ADDRESS, friendlyHubError, useHubRun } from "@/lib/hub";
+import { PlayWithBadge, hubStepLabel } from "@/components/arena/HubPlay";
 
-const GAME_COST_ETH = 0.00001;
-const SPACE_HUGGERS_CONTRACT_ADDRESS = "0x895087a3b85C38DAB365495A5E1EA518459A9750";
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3000";
-const SPACE_HUGGERS_ABI = [
-  {
-    "inputs": [
-      { "internalType": "uint256", "name": "level", "type": "uint256" },
-      { "internalType": "uint256", "name": "kills", "type": "uint256" },
-      { "internalType": "uint256", "name": "points", "type": "uint256" },
-      { "internalType": "uint256", "name": "nonce", "type": "uint256" },
-      { "internalType": "bytes", "name": "signature", "type": "bytes" }
-    ],
-    "name": "submitLevelScore",
-    "outputs": [],
-    "stateMutability": "external",
-    "type": "function"
-  }
-];
+// Space Huggers on HairGames Hub V2 (lib/hub.js). The game (public/SpaceHuggers) starts playing as soon as
+// it loads and tells this page when a level ends (SPACE_HUGGERS_LEVEL_COMPLETE, with its total kills),
+// then waits for WEB3_TX_SUCCESS to go on. Each stretch of play from one save to the next is a run on the
+// hub: it starts when the game is ready, and the next one starts right after each save, before the game
+// goes on. The server works out each level's score from its kills and the lives left.
+const SESSION_PATH = "/api/hub/game/space_huggers/session";
+const VERIFY_PATH = "/api/hub/game/space_huggers/verify";
 
 export default function SpaceHuggersGame() {
   const { address, isConnected } = useAccount();
-  const { writeContractAsync } = useWriteContract();
+  const hub = useHubRun("space_huggers");
+  const hubRef = useRef(hub); // a new object every render; callbacks read the latest through this
+  hubRef.current = hub;
+  const onChain = !!HUB_ADDRESS;
 
-  const [txLoading, setTxLoading] = useState(false);
-  const [txError, setTxError] = useState(null);
-  const [currentLevelData, setCurrentLevelData] = useState(null);
-  const [activeTxHash, setActiveTxHash] = useState(undefined);
+  const [saving, setSaving] = useState(null); // { level, kills } while a level is being saved
+  const [error, setError] = useState(null);
 
   const iframeRef = useRef(null);
-  const hasSubmittedRef = useRef(false);
-  
-  // ANTI-CHEAT: Trackers for strictly sequential progression 
+  const runRef = useRef(null); // { startedAt, promise } for the open run
+  const pendingRef = useRef(null); // the level being saved
+  // The game's level sequence: levels go in order, and total kills only reset with level 1.
   const expectedLevelRef = useRef(1);
-  const lastSuccessfulTotalKillsRef = useRef(0);
-
-  const { isLoading: isConfirming, isSuccess: isConfirmed } = useWaitForTransactionReceipt({
-    hash: activeTxHash,
-  });
+  const lastTotalKillsRef = useRef(0);
 
   useEffect(() => {
     document.body.style.overflow = "hidden";
     return () => { document.body.style.overflow = ""; };
   }, []);
 
-  // Handle successful transaction confirmation
+  const tellGame = () => iframeRef.current?.contentWindow?.postMessage({ type: "WEB3_TX_SUCCESS" }, "*");
+
+  // Opens a run if none is open; resolves once it has (or rejects if it couldn't).
+  const ensureRun = useCallback(() => {
+    if (!runRef.current) {
+      const run = { startedAt: Date.now() };
+      run.promise = hubRef.current.start({ params: 0, sessionPath: SESSION_PATH }).then(
+        () => hubRef.current.dismissStart(),
+        (err) => {
+          if (runRef.current === run) runRef.current = null;
+          throw err;
+        },
+      );
+      runRef.current = run;
+    }
+    return runRef.current.promise;
+  }, []);
+
+  // The game plays from the moment it loads. (A failed start is tried again at the end of the level.)
   useEffect(() => {
-    if (isConfirmed && activeTxHash) {
-      console.log("Transaction successfully written to block matrix!");
+    if (onChain && isConnected && address) ensureRun().catch(() => {});
+  }, [onChain, isConnected, address, ensureRun]);
 
-      if (iframeRef.current && iframeRef.current.contentWindow) {
-        iframeRef.current.contentWindow.postMessage({ type: "WEB3_TX_SUCCESS" }, "*");
-      }
-
-      // ONLY advance the progression trackers upon successful confirmation
-      if (currentLevelData) {
-        expectedLevelRef.current = currentLevelData.level + 1;
-        lastSuccessfulTotalKillsRef.current = currentLevelData.incomingTotalKills;
-      }
-
-      setTxLoading(false);
-      setCurrentLevelData(null);
-      hasSubmittedRef.current = false;
-      setActiveTxHash(undefined);
-    }
-  }, [isConfirmed, activeTxHash, currentLevelData]);
-
-  useEffect(() => {
-    const handleMessage = async (event) => {
-      if (event.source !== iframeRef.current?.contentWindow) return;
-      if (!event.data || event.data.type !== "SPACE_HUGGERS_LEVEL_COMPLETE") return;
-
-      let { level, livesRemaining, kills: incomingTotalKills } = event.data;
-
-      if (!isConnected || !address) {
-        console.error("Wallet not connected. Cannot submit level score data.");
-        return;
-      }
-      
-      // Detect game restart
-      if (level === 1) {
-        expectedLevelRef.current = 1;
-        lastSuccessfulTotalKillsRef.current = 0;
-      } else if (incomingTotalKills < lastSuccessfulTotalKillsRef.current) {
-        console.error("Anti-cheat: Invalid state. Kills decreased without resetting to Level 1.");
-        return;
-      }
-
-      // Prevent level skipping
-      if (level !== expectedLevelRef.current) {
-        console.error(`Anti-cheat: Level skip detected! Expected level ${expectedLevelRef.current}, but got ${level}.`);
-        return; 
-      }
-
-      if (hasSubmittedRef.current) return;
-      hasSubmittedRef.current = true;
-
-      // Kills for this specific level run
-      const currentLevelKills = incomingTotalKills - lastSuccessfulTotalKillsRef.current;
-
-      // Save payload so trackers can be updated strictly on success/bypass later
-      setCurrentLevelData({ level, livesRemaining, kills: currentLevelKills, score: null, incomingTotalKills });
-      setTxLoading(true);
-      setTxError(null);
-
-      try {
-        console.log(`Submitting stats for Level ${level} to the secure backend authority...`);
-
-        const verifyRes = await fetch(`${API_BASE}/api/points/verify`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            gameId: "space_huggers",
-            wallet: address,
-            level: level,
-            kills: currentLevelKills,
-            livesRemaining: livesRemaining
-          }),
+  // Saves the pending level and opens the next run, then lets the game go on.
+  const saveLevel = useCallback(async (retry = false) => {
+    const level = pendingRef.current;
+    if (!level) return;
+    setError(null);
+    try {
+      const hub = hubRef.current;
+      if (retry) await hub.retrySave();
+      else {
+        await ensureRun();
+        const run = runRef.current;
+        runRef.current = null; // the next stretch of play is a new run
+        await hub.save({
+          verifyPath: VERIFY_PATH,
+          body: { result: { level: level.level, kills: level.kills, livesRemaining: level.livesRemaining, durationMs: Date.now() - run.startedAt } },
         });
-
-        if (!verifyRes.ok) throw new Error("Failed anti-cheat verification script check.");
-        const { nonce, signature, points } = await verifyRes.json();
-
-        setCurrentLevelData(prev => ({ ...prev, score: points }));
-        console.log("Backend verification approved. Requesting on-chain transaction signature...");
-
-        const txHash = await writeContractAsync({
-          address: SPACE_HUGGERS_CONTRACT_ADDRESS,
-          abi: SPACE_HUGGERS_ABI,
-          functionName: 'submitLevelScore',
-          args: [BigInt(level), BigInt(currentLevelKills), BigInt(points), BigInt(nonce), signature],
-          value: parseEther(String(GAME_COST_ETH))
-        });
-
-        setActiveTxHash(txHash);
-
-        const res = await fetch(`${API_BASE}/api/points/add`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            wallet: address,
-            txHash: txHash,
-            score: points,
-            gameId: "space_huggers"
-          }),
-        });
-
-        if (!res.ok) throw new Error("Failed to write updated score payload data to API.");
-        console.log("On-chain points ledger updated successfully. Waiting for block confirmation...");
-
-      } catch (err) {
-        console.error('Score submit error execution:', err);
-        setTxError(err?.message ?? 'Unknown submission error');
-        setTxLoading(false);
-        hasSubmittedRef.current = false;
       }
-    };
-
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
-  }, [isConnected, address, writeContractAsync]);
-
-  const handleManualBypassRetry = () => {
-    // If bypassing, act as if level succeeded so the next one isn't rejected
-    if (currentLevelData) {
-      expectedLevelRef.current = currentLevelData.level + 1;
-      lastSuccessfulTotalKillsRef.current = currentLevelData.incomingTotalKills;
+      hub.dismissSave();
+      expectedLevelRef.current = level.level + 1;
+      lastTotalKillsRef.current = level.totalKills;
+      pendingRef.current = null;
+      setSaving(null);
+      ensureRun().catch(() => {});
+      tellGame();
+    } catch (err) {
+      setError(friendlyHubError(err));
     }
+  }, [ensureRun]);
 
-    hasSubmittedRef.current = false;
-    setTxLoading(false);
-    setTxError(null);
-    setActiveTxHash(undefined);
-    setCurrentLevelData(null);
-    if (iframeRef.current && iframeRef.current.contentWindow) {
-      iframeRef.current.contentWindow.postMessage({ type: "WEB3_TX_SUCCESS" }, "*");
+  const skipLevel = () => {
+    const level = pendingRef.current;
+    if (level) {
+      expectedLevelRef.current = level.level + 1;
+      lastTotalKillsRef.current = level.totalKills;
     }
+    pendingRef.current = null;
+    hubRef.current.dismissSave();
+    setSaving(null);
+    setError(null);
+    ensureRun().catch(() => {});
+    tellGame();
   };
+
+  const handlers = useRef(null);
+  handlers.current = (data) => {
+    if (pendingRef.current) return; // a level is being saved already
+    if (!onChain || !isConnected) {
+      tellGame(); // nothing to save without a wallet: let the game go on
+      return;
+    }
+    const { level, livesRemaining, kills: totalKills } = data;
+    if (level === 1) {
+      // A new game: the sequence starts over.
+      expectedLevelRef.current = 1;
+      lastTotalKillsRef.current = 0;
+    } else if (totalKills < lastTotalKillsRef.current || level !== expectedLevelRef.current) {
+      console.error("Space Huggers: level out of sequence, not saved", { level, expected: expectedLevelRef.current });
+      tellGame();
+      return;
+    }
+    pendingRef.current = { level, livesRemaining, totalKills, kills: totalKills - lastTotalKillsRef.current };
+    setSaving({ level, kills: pendingRef.current.kills });
+    saveLevel();
+  };
+
+  useEffect(() => {
+    const onMessage = (event) => {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      if (event.data?.type === "SPACE_HUGGERS_LEVEL_COMPLETE") handlers.current(event.data);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
 
   return (
     <div className="flex flex-col h-screen bg-background relative">
-      {txLoading && (
+      {saving && !error && (
         <div className="absolute inset-0 bg-neutral-950/85 backdrop-blur-md z-50 flex flex-col items-center justify-center text-white p-4">
           <Loader2 className="h-12 w-12 animate-spin text-cyan-500 mb-4" />
-          <h2 className="text-2xl font-bold tracking-wider text-cyan-400 animate-pulse font-mono">
-            SECURED ANTI-CHEAT VERIFICATION
-          </h2>
-          {currentLevelData && (
-            <p className="text-neutral-400 mt-2 text-sm font-mono bg-white/5 border border-white/10 px-4 py-1.5 rounded">
-              Level: {currentLevelData.level} | Kills: {currentLevelData.kills} | Points: {currentLevelData.score !== null ? hpForScore("space_huggers", currentLevelData.score) : "Calculating..."}
-            </p>
-          )}
-          <p className="text-xs text-neutral-500 mt-4 font-mono animate-bounce">
-            {isConfirming
-              ? "Transaction submitted! Waiting for Hemi network block confirmation..."
-              : "Please approve and sign the wallet confirmation prompt..."}
+          <h2 className="text-2xl font-bold tracking-wider text-cyan-400 animate-pulse font-mono">SAVING LEVEL {saving.level}</h2>
+          <p className="text-neutral-400 mt-2 text-sm font-mono bg-white/5 border border-white/10 px-4 py-1.5 rounded">
+            Level: {saving.level} | Kills: {saving.kills}
           </p>
+          <p className="text-xs text-neutral-500 mt-4 font-mono">{hubStepLabel("save", hub.saving) || hubStepLabel("start", hub.starting)}</p>
         </div>
       )}
 
-      {txError && (
+      {error && (
         <div className="absolute inset-0 bg-neutral-950/90 backdrop-blur-md z-50 flex flex-col items-center justify-center text-white p-6 max-w-xl mx-auto text-center">
           <AlertCircle className="h-14 w-14 text-rose-500 mb-4" />
-          <h2 className="text-xl font-bold tracking-wider text-rose-400 font-mono uppercase">
-            Transaction Execution Failed
-          </h2>
-          <p className="text-sm text-neutral-400 mt-2 bg-rose-500/10 border border-rose-500/20 px-4 py-2 rounded font-mono break-all">
-            {txError}
-          </p>
+          <h2 className="text-xl font-bold tracking-wider text-rose-400 font-mono uppercase">Couldn't save the level</h2>
+          <p className="text-sm text-neutral-400 mt-2 bg-rose-500/10 border border-rose-500/20 px-4 py-2 rounded font-mono break-all">{error}</p>
           <div className="flex gap-4 mt-6">
-            <Button
-              variant="destructive"
-              onClick={handleManualBypassRetry}
-              className="font-mono text-xs uppercase tracking-wider"
-            >
-              Skip & Continue Game Loop
+            <Button variant="destructive" onClick={skipLevel} className="font-mono text-xs uppercase tracking-wider">
+              Skip & Continue
             </Button>
-            <Button
-              variant="outline"
-              onClick={() => {
-                hasSubmittedRef.current = false;
-                setTxError(null);
-              }}
-              className="font-mono text-xs uppercase tracking-wider"
-            >
-              Retry Submission
+            <Button variant="outline" onClick={() => saveLevel(true)} className="font-mono text-xs uppercase tracking-wider">
+              Retry
             </Button>
           </div>
         </div>
@@ -242,13 +169,10 @@ export default function SpaceHuggersGame() {
             <ArrowLeft className="h-4 w-4" /> Back to Dashboard
           </Button>
         </Link>
-        <div className="flex items-center gap-3">
-          <span className="text-sm text-muted-foreground font-mono">
-            Entry Fee: <span className="text-white">{GAME_COST_ETH} ETH</span>
-          </span>
-          <span className="text-xs px-2 py-1 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
-            LIVE
-          </span>
+        <div className="flex items-center gap-4">
+          {onChain && isConnected && <PlayWithBadge />}
+          {onChain && !isConnected && <ConnectButton label="Connect to save your levels" showBalance={false} chainStatus="none" />}
+          <span className="hidden sm:inline text-sm font-semibold text-white">Space Huggers</span>
         </div>
       </div>
 
@@ -256,7 +180,7 @@ export default function SpaceHuggersGame() {
         ref={iframeRef}
         src="/SpaceHuggers/index.html"
         className="flex-1 w-full border-none"
-        title="Void Striker"
+        title="Space Huggers"
         allow="autoplay"
       />
     </div>

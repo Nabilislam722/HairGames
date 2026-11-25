@@ -1,12 +1,11 @@
 import { useEffect } from "react";
-import { Link } from "wouter";
 import { Check, Loader2, AlertCircle, Zap, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { useGameSession, formatSessionEth, SESSION_DEFAULT_TOP_UP } from "@/lib/gameSession";
+import { useGameSession, formatSessionEth } from "@/lib/gameSession";
 
 // Shared UI for hub games (lib/hub.js): how the player is playing, and the start and save progress.
 
-const START_STEPS = {
+export const START_STEPS = {
   session: [
     { key: "send", label: "Starting on chain with your session key" },
     { key: "session", label: "Getting the game ready" },
@@ -17,7 +16,7 @@ const START_STEPS = {
   ],
 };
 
-const saveSteps = (mode) => [
+export const saveSteps = (mode) => [
   { key: "verify", label: "Checking your game" },
   { key: "clock", label: "Waiting for the chain's clock" },
   mode === "session" ? { key: "send", label: "Saving with your session key" } : { key: "wallet", label: "Confirm the save in your wallet" },
@@ -25,51 +24,47 @@ const saveSteps = (mode) => [
   { key: "record", label: "Updating your progress" },
 ];
 
-// In the page header: session key (no popups) or wallet, with a switch, and the key's balance.
+// The label of the step a start or save ({ mode, step }) is on, for pages with their own overlays.
+export function hubStepLabel(kind, state) {
+  if (!state) return "";
+  if (state.step === "done") return kind === "start" ? "Ready" : "Saved";
+  const steps = kind === "start" ? START_STEPS[state.mode] : saveSteps(state.mode);
+  return steps.find((s) => s.key === state.step)?.label ?? "";
+}
+
+// In the page header: session key (no popups) and the key's balance, or the wallet, whose games don't
+// count toward daily tasks, with a button that opens the play choice (PlayGate) to fix that.
 export function PlayWithBadge() {
   const session = useGameSession();
   if (!session.enabled) return null;
-  const { status, playWith, usesKey, busy } = session;
+  const { status, playWith, usesKey } = session;
   const active = status === "active";
 
   if (usesKey) {
     return (
-      <div className="flex items-center gap-2 text-xs">
-        <span className="flex items-center gap-1 font-semibold text-lime-300" title="Your games send their transactions with your session key">
-          <Zap className="h-3.5 w-3.5" fill="currentColor" strokeWidth={0} /> No popups · {formatSessionEth(session.balance)} ETH
-        </span>
-        <button type="button" className="text-white/45 underline-offset-2 hover:text-white hover:underline" onClick={() => session.setPlayWith("wallet")}>
-          Use wallet
-        </button>
-      </div>
+      <span className="flex items-center gap-1 text-xs font-semibold text-lime-300" title="Your games send their transactions with your session key">
+        <Zap className="h-3.5 w-3.5" fill="currentColor" strokeWidth={0} /> No popups · {formatSessionEth(session.balance)} ETH
+      </span>
     );
   }
-  if (active && playWith === "wallet") {
-    return (
-      <div className="flex items-center gap-2 text-xs">
-        <span className="flex items-center gap-1 text-white/60"><Wallet className="h-3.5 w-3.5" /> Wallet</span>
-        <button type="button" className="font-semibold text-lime-300 hover:underline underline-offset-2" onClick={() => session.setPlayWith("session")}>
-          Use session key
-        </button>
-      </div>
-    );
-  }
-  if (active) {
-    return (
-      <div className="flex items-center gap-2 text-xs">
-        <span className="font-semibold text-amber-300">Session low on ETH</span>
-        <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={!!busy} onClick={() => session.addFunds(SESSION_DEFAULT_TOP_UP)}>
-          {busy === "fund" ? <Loader2 className="h-3 w-3 animate-spin" /> : `Add ${SESSION_DEFAULT_TOP_UP} ETH`}
-        </Button>
-      </div>
-    );
-  }
+  const low = active && playWith !== "wallet";
+  const fix = !active ? (status === "expired" ? "Renew session" : "Start a session") : low ? "Add funds" : "Use session key";
   return (
     <div className="flex items-center gap-2 text-xs">
-      <span className="flex items-center gap-1 text-white/60"><Wallet className="h-3.5 w-3.5" /> Wallet</span>
-      <Link href="/dashboard" className="font-semibold text-lime-300 hover:underline underline-offset-2">
-        {status === "expired" ? "Renew your session" : "Start a session"}
-      </Link>
+      {low ? (
+        <span className="font-semibold text-amber-300">Session low on ETH</span>
+      ) : (
+        <span className="flex items-center gap-1 text-white/60" title="Wallet games are saved, but don't count toward daily tasks">
+          <Wallet className="h-3.5 w-3.5" /> Wallet · not counted for tasks
+        </span>
+      )}
+      <button
+        type="button"
+        className="font-semibold text-lime-300 underline-offset-2 hover:underline"
+        onClick={() => session.askToPlay(true).catch(() => {})}
+      >
+        {fix}
+      </button>
     </div>
   );
 }

@@ -102,21 +102,26 @@ async function recordCandyLevel(wallet, runId, score, { level, stars }) {
 }
 
 /**
- * A wallet's saved hub runs on a UTC day: plays per gameId (by save time) and seconds of verified play
- * per gameId (by when it was played), with totals.
+ * What counts toward a wallet's daily tasks on a UTC day: its saved hub runs started with a game session,
+ * as plays per gameId (by save time) and seconds of verified play per gameId (by when it was played),
+ * with totals.
  */
 export async function hubActivityOn(wallet, day) {
   wallet = wallet.toLowerCase();
   const start = new Date(`${day}T00:00:00.000Z`);
   const end = new Date(start.getTime() + DAY_MS);
+  // Only runs started with a game session count: their start was sent by a session key, not the wallet
+  // (the hub only takes a start from the player or a key live for them). A session run still counts if
+  // the wallet had to send its save.
+  const bySession = { sender: { $exists: true, $ne: wallet } };
   const [plays, seconds] = await Promise.all([
     HubRun.aggregate([
-      { $match: { player: wallet, status: "saved", savedAt: { $gte: start, $lt: end } } },
+      { $match: { player: wallet, status: "saved", savedAt: { $gte: start, $lt: end }, ...bySession } },
       { $group: { _id: "$gameId", n: { $sum: 1 } } },
     ]),
     // A run's play on this day was saved this day, or the next if it ran past midnight.
     HubRun.aggregate([
-      { $match: { player: wallet, status: "saved", savedAt: { $gte: start, $lt: new Date(end.getTime() + DAY_MS) }, [`activeByDay.${day}`]: { $gt: 0 } } },
+      { $match: { player: wallet, status: "saved", savedAt: { $gte: start, $lt: new Date(end.getTime() + DAY_MS) }, [`activeByDay.${day}`]: { $gt: 0 }, ...bySession } },
       { $group: { _id: "$gameId", s: { $sum: `$activeByDay.${day}` } } },
     ]),
   ]);

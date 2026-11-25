@@ -3,7 +3,6 @@ import { provider } from "../config/provider.js";
 import { DAILY_TASKS, ECOSYSTEM_CONTRACTS, HEMI_BITCOIN_KIT, HUB } from "../config/constants.js";
 import DailyTask from "../models/DailyTask.js";
 import DailyTaskDraw from "../models/DailyTaskDraw.js";
-import ProcessedTx from "../models/ProcessedTx.js";
 import { hubActivityOn } from "./hubRuns.js";
 
 const DAY_MS = 86400000;
@@ -111,24 +110,11 @@ export async function currentTasks(draw) {
 }
 
 /**
- * The wallet's activity on `day`, per gameId and in all: plays (game saves credited the old way, plus
- * saved runs on the hub) and seconds of verified play on the hub.
+ * The wallet's activity on `day`, per gameId and in all: saved runs on the hub and seconds of verified
+ * play, counting only games started with a game session (see hubActivityOn).
  */
 export async function activityOn(wallet, day) {
-  const start = new Date(dayStart(day));
-  const [rows, hub] = await Promise.all([
-    ProcessedTx.aggregate([
-      { $match: { wallet: wallet.toLowerCase(), createdAt: { $gte: start, $lt: new Date(start.getTime() + DAY_MS) } } },
-      { $group: { _id: "$gameId", plays: { $sum: 1 } } },
-    ]),
-    hubActivityOn(wallet, day),
-  ]);
-  const byGame = Object.fromEntries(rows.map((r) => [r._id, r.plays]));
-  for (const [gameId, n] of Object.entries(hub.plays.byGame)) byGame[gameId] = (byGame[gameId] ?? 0) + n;
-  return {
-    plays: { byGame, total: Object.values(byGame).reduce((sum, n) => sum + n, 0) },
-    seconds: hub.seconds,
-  };
+  return hubActivityOn(wallet, day);
 }
 
 /** How far the wallet is with a task: { progress, goal, unit }, progress capped at the goal. */

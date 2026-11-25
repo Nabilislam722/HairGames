@@ -1,62 +1,46 @@
 import React, { useState, useRef, useCallback, useEffect } from "react";
-import { ethers } from "ethers";
+import { useAccount } from "wagmi";
+import { useConnectModal } from "@rainbow-me/rainbowkit";
 import CanvasGame from "./components/CanvasGame";
 import HUD from "./components/HUD";
 import TouchControls from "./components/TouchControls";
 import { initAudio, playClickSound, playHoverSound } from "./lib/audio";
+import { friendlyHubError, useHubRun } from "@/lib/hub";
+import { PlayWithBadge, hubStepLabel } from "@/components/arena/HubPlay";
 
-// Web3 & Endpoint Constants 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:3000";
-const FISHING_CONTRACT_ADDRESS = "0x45cee112Ba2EbDE8224a1fA14D329f6AB190a7eA";
-const HEMI_CHAIN_ID = "0xa867";
-const GAME_COST_ETH = "0.00001";
+// Max Prø Fishing on HairGames Hub V2 (lib/hub.js): every game starts a run on the hub, and its score is
+// checked by the server and saved when the game ends (services/reportedGames.js). It pays no HP of its
+// own: it counts toward daily tasks.
+const SESSION_PATH = "/api/hub/game/fishing_party/session";
+const VERIFY_PATH = "/api/hub/game/fishing_party/verify";
 
-
-const HEMI_CHAIN_DETAILS = {
-  chainId: HEMI_CHAIN_ID,
-  chainName: "Hemi Network",
-  nativeCurrency: {
-    name: "Ethereum",
-    symbol: "ETH",
-    decimals: 18,
-  },
-  rpcUrls: ["https://rpc.hemi.network/rpc"],
-  blockExplorerUrls: ["https://explorer.hemi.xyz"],
+const FRESH_STATS = {
+  level: 1,
+  lives: 3,
+  score: 0,
+  fishCollected: 0,
+  fishRequired: 20,
+  totalFish: 0,
+  maxLevelReached: 1,
 };
 
-// States: "idle" | "connecting" | "initializing_session" | "waiting_session_confirm" | "error_starting"
-//       | "generating" | "signing" | "indexing" | "success" | "error" | "syncFailed"
+// submitStatus: "idle" | "initializing_session" | "error_starting" | "generating" (saving) | "success" | "error"
 export default function Mxfishing() {
   const [gameState, setGameState] = useState("START");
   const [isPortrait, setIsPortrait] = useState(false);
-  const [stats, setStats] = useState({
-    level: 1,
-    lives: 3,
-    score: 0,
-    fishCollected: 0,
-    fishRequired: 20,
-    totalFish: 0,
-    maxLevelReached: 1,
-  });
+  const [stats, setStats] = useState(FRESH_STATS);
 
-  // ── Web3 Connection States ──────────────────────────────────────────────
-  const [walletAddress, setWalletAddress] = useState("");
+  // ── Hub state ───────────────────────────────────────────────────────────
+  const { address: walletAddress, isConnected } = useAccount();
+  const { openConnectModal } = useConnectModal();
+  const hub = useHubRun("fishing_party");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStatus, setSubmitStatus] = useState("idle");
   const [submitError, setSubmitError] = useState("");
-  const [pointsAwarded, setPointsAwarded] = useState(0);
-  const [txHash, setTxHash] = useState(null);
-  const [isDisabled, setIsDisabled] = useState(false);
-  // Set when handleStart reverts with "Session already in progress". While
-  // true, the Start Game button clears the dangling session instead of
-  // retrying startGame() (which would just revert again).
-  const [isStuckSession, setIsStuckSession] = useState(false);
-  const [clearStatus, setClearStatus] = useState("idle"); // idle | requesting | clearing | error
 
   const gameRef = useRef(null);
-  // Holds everything needed to retry JUST the DB sync after a successful
-  // on-chain submission, without ever touching submitGameResult again.
-  const lastSubmissionRef = useRef(null);
+  const runStartRef = useRef(0); // when this game's run started (ms)
+  const saveStartedRef = useRef(false); // a retry picks the save up where it stopped
 
   // Check for portrait orientation dynamically
   useEffect(() => {
@@ -74,379 +58,71 @@ export default function Mxfishing() {
     };
   }, []);
 
-  // Check if wallet is already connected on page load
-  useEffect(() => {
-    if (window.ethereum) {
-      window.ethereum.request({ method: "eth_accounts" })
-        .then((accounts) => {
-          if (accounts && accounts.length > 0) {
-            setWalletAddress(accounts[0]);
-          }
-        })
-        .catch((err) => console.error("Error fetching accounts:", err));
+  const handleConnectWallet = () => openConnectModal?.();
 
-      const handleAccountsChanged = (accounts) => {
-        if (accounts.length > 0) {
-          setWalletAddress(accounts[0]);
-        } else {
-          setWalletAddress("");
-        }
-      };
-
-      window.ethereum.on("accountsChanged", handleAccountsChanged);
-      return () => {
-        if (window.ethereum.removeListener) {
-          window.ethereum.removeListener("accountsChanged", handleAccountsChanged);
-        }
-      };
-    }
-  }, []);
-
-  const handleConnectWallet = async () => {
-    if (!window.ethereum) {
-      alert("No crypto wallet detected. Please install MetaMask or another compatible wallet.");
-      return null;
-    }
-    try {
-      setSubmitStatus("connecting");
-      const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
-      const address = accounts[0];
-      setWalletAddress(address);
-      return address;
-    } catch (err) {
-      console.error("Wallet connection failed:", err);
-      setSubmitError("Failed to connect wallet: " + err.message);
-      setSubmitStatus("error_starting");
-      return null;
-    }
-  };
-
-  // ── START GAME: On-Chain Session Initialization ────────────────────────
+  // ── START GAME: a run on the hub ────────────────────────────────────────
   const handleStart = async () => {
     initAudio();
     playClickSound();
     setSubmitError("");
+    if (!isConnected) {
+      handleConnectWallet();
+      return;
+    }
 
     try {
-      // 1. Ensure Wallet Connection
-      let currentWallet = walletAddress;
-      if (!currentWallet) {
-        currentWallet = await handleConnectWallet();
-        if (!currentWallet) return;
-      }
-
-      // 2. Switch/Add Hemi Network
-      setSubmitStatus("connecting");
-      const provider = new ethers.BrowserProvider(window.ethereum);
-      const network = await provider.getNetwork();
-      if (network.chainId !== 43111n && network.chainId !== 43111) {
-        try {
-          await window.ethereum.request({
-            method: "wallet_switchEthereumChain",
-            params: [{ chainId: HEMI_CHAIN_ID }],
-          });
-        } catch (switchError) {
-          if (switchError.code === 4902) {
-            await window.ethereum.request({
-              method: "wallet_addEthereumChain",
-              params: [HEMI_CHAIN_DETAILS],
-            });
-          } else {
-            throw switchError;
-          }
-        }
-      }
-
-      // 3. Trigger Game-Start session on-chain
       setSubmitStatus("initializing_session");
-      const signer = await provider.getSigner();
+      await hub.start({ params: 0, sessionPath: SESSION_PATH });
+      hub.dismissStart();
 
-      const contract = new ethers.Contract(
-        FISHING_CONTRACT_ADDRESS,
-        [
-          "function startGame() external",
-          "function submitGameResult(uint256 finalScore, uint256 totalFish, uint256 nonce, bytes signature) external"
-        ],
-        signer
-      );
-
-      const tx = await contract.startGame();
-
-      setSubmitStatus("waiting_session_confirm");
-      await tx.wait();
-
-      // 4. Request Fullscreen
       try {
         const el = document.documentElement;
-        if (el.requestFullscreen) {
-          await el.requestFullscreen();
-        }
+        if (el.requestFullscreen) await el.requestFullscreen();
       } catch (error) {
         console.warn("Fullscreen denied/unsupported:", error);
       }
 
-      // Reset local gameplay + submission state
-      setStats({
-        level: 1,
-        lives: 3,
-        score: 0,
-        fishCollected: 0,
-        fishRequired: 20,
-        totalFish: 0,
-        maxLevelReached: 1,
-      });
-
-      lastSubmissionRef.current = null;
-      setTxHash(null);
-      setIsStuckSession(false);
-      setClearStatus("idle");
+      setStats(FRESH_STATS);
+      runStartRef.current = Date.now();
+      saveStartedRef.current = false;
       setSubmitStatus("idle");
-      setPointsAwarded(0);
       setGameState("PLAYING");
-
     } catch (err) {
-      console.error("Session Initialization Failed:", err);
-      const isStuck = err.reason === "Session already in progress" || err.message?.includes("Session already in progress");
-      if (isStuck) {
-        setIsStuckSession(true);
-        setSubmitError("You have an unresolved session on-chain. Click again to clear it, then start a new game.");
-      } else {
-        setSubmitError(err.reason || err.message || "Failed to secure an active game session on Hemi Ledger.");
-      }
+      console.error("Couldn't start the game:", err);
+      hub.dismissStart();
+      setSubmitError(friendlyHubError(err));
       setSubmitStatus("error_starting");
     }
   };
 
-  // Closes out a dangling on-chain session by submitting a 0-score result.
-  // Only reachable from the "stuck session" error state — never called as
-  // part of the normal start flow.
-  const handleClearStuckSession = async () => {
-    setSubmitError("");
-    setClearStatus("requesting");
-
-    try {
-      let currentWallet = walletAddress;
-      if (!currentWallet) {
-        currentWallet = await handleConnectWallet();
-        if (!currentWallet) {
-          setClearStatus("idle");
-          return;
-        }
-      }
-
-      const provider = new ethers.BrowserProvider(window.ethereum);
-
-      const sigResponse = await fetch(`${API_BASE_URL}/api/fishing/signature`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          player: currentWallet,
-          finalScore: 0,
-          totalFish: 0,
-        }),
-      });
-
-      if (!sigResponse.ok) {
-        const errorData = await sigResponse.json().catch(() => ({}));
-        throw new Error(errorData.error || "Failed to generate clear-session signature");
-      }
-
-      const { finalScore, totalFish, nonce, signature } = await sigResponse.json();
-
-      setClearStatus("clearing");
-      const signer = await provider.getSigner();
-      const contract = new ethers.Contract(
-        FISHING_CONTRACT_ADDRESS,
-        [
-          "function submitGameResult(uint256 finalScore, uint256 totalFish, uint256 nonce, bytes signature) external"
-        ],
-        signer
-      );
-
-      // NOTE: submitGameResult is payable — clearing a stuck session still
-      // sends the entry fee unless the contract exempts 0-score submissions.
-      setIsDisabled(true);
-      const tx = await contract.submitGameResult(
-        BigInt(finalScore),
-        BigInt(totalFish),
-        BigInt(nonce),
-        signature,
-        { value: ethers.parseEther(GAME_COST_ETH) }
-      );
-      
-
-      const receipt = await tx.wait();
-      if (!receipt || receipt.status !== 1) {
-        throw new Error("Clear-session transaction failed on-chain");
-      }
-
-      setIsStuckSession(false);
-      setSubmitStatus("idle");
-      setSubmitError("");
-      setClearStatus("idle");
-    } catch (err) {
-      console.error("Clear stuck session failed:", err);
-      setSubmitError(err.reason || err.message || "Failed to clear the stuck session.");
-      setClearStatus("error");
-    }
-  };
-
-  // Posts an already-confirmed run to the backend. Pulled out on its own so
-  // it can be re-run from the "syncFailed" screen WITHOUT calling
-  // submitGameResult again — by that point the on-chain session is already
-  // closed, so a second submission would just revert.
-  const syncScoreToBackend = async ({ wallet, finalScore, txHash: confirmedTxHash }) => {
-    const claimResponse = await fetch(`${API_BASE_URL}/api/points/add`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        wallet,
-        txHash: confirmedTxHash,
-        score: finalScore,
-        gameId: "fishing_party"
-      }),
-    });
-
-    if (!claimResponse.ok) {
-      const errorData = await claimResponse.json().catch(() => ({}));
-      throw new Error(errorData.error || "Failed to link points to your profile");
-    }
-
-    const claimData = await claimResponse.json();
-    return claimData.added ?? finalScore;
-    setIsDisabled(false);
-  };
-
-  // ── SCORE SUBMISSION: End of Game ─────────────────────────────────────
+  // ── SCORE: saved when the game ends ─────────────────────────────────────
   const handleSubmitScore = async () => {
     if (isSubmitting) return;
     setIsSubmitting(true);
     setSubmitStatus("generating");
     setSubmitError("");
-
-    let currentWallet = walletAddress;
-    let confirmedTxHash;
-    let finalScore;
-    let totalFish;
-
     try {
-      if (!currentWallet) {
-        currentWallet = await handleConnectWallet();
-        if (!currentWallet) {
-          setIsSubmitting(false);
-          setSubmitStatus("idle");
-          return;
-        }
+      if (saveStartedRef.current) {
+        await hub.retrySave();
+      } else {
+        saveStartedRef.current = true;
+        await hub.save({
+          verifyPath: VERIFY_PATH,
+          body: { result: { finalScore: stats.score, totalFish: stats.totalFish, durationMs: Date.now() - runStartRef.current } },
+        });
       }
-
-      const provider = new ethers.BrowserProvider(window.ethereum);
-
-      // Request backend signature
-      const sigResponse = await fetch(`${API_BASE_URL}/api/fishing/signature`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          player: currentWallet,
-          finalScore: stats.score,
-          totalFish: stats.totalFish,
-        }),
-      });
-
-      if (!sigResponse.ok) {
-        const errorData = await sigResponse.json().catch(() => ({}));
-        throw new Error(errorData.error || "Failed to generate server signature");
-      }
-
-      const sigData = await sigResponse.json();
-      finalScore = sigData.finalScore;
-      totalFish = sigData.totalFish;
-      const { nonce, signature } = sigData;
-
-      // Submit on-chain with validated signature
-      setSubmitStatus("signing");
-      const signer = await provider.getSigner();
-      const contract = new ethers.Contract(
-        FISHING_CONTRACT_ADDRESS,
-        [
-          "function submitGameResult(uint256 finalScore, uint256 totalFish, uint256 nonce, bytes signature) external"
-        ],
-        signer
-      );
-
-      const tx = await contract.submitGameResult(
-        BigInt(finalScore),
-        BigInt(totalFish),
-        BigInt(nonce),
-        signature,
-        { value: ethers.parseEther(GAME_COST_ETH) }
-      );
-
-      confirmedTxHash = tx.hash;
-      setTxHash(tx.hash);
-
-      setSubmitStatus("indexing");
-      const receipt = await tx.wait();
-      if (!receipt || receipt.status !== 1) {
-        throw new Error("On-chain transaction execution failed");
-      }
-    } catch (err) {
-      // Everything up to here happens BEFORE the chain accepts the result,
-      // so a plain retry (re-running this function from scratch) is safe.
-      console.error("On-chain submission failed:", err);
-      setSubmitError(err.reason || err.message || "An unexpected transaction error occurred.");
-      setSubmitStatus("error");
-      setIsSubmitting(false);
-      return;
-    }
-
-    // The result is settled on-chain no matter what happens next — keep
-    // what's needed to retry just the DB write without resubmitting to chain.
-    lastSubmissionRef.current = { wallet: currentWallet, finalScore, txHash: confirmedTxHash };
-
-    try {
-      const added = await syncScoreToBackend(lastSubmissionRef.current);
-      setPointsAwarded(added);
+      hub.dismissSave();
       setSubmitStatus("success");
     } catch (err) {
-      // Chain succeeded, only the DB write failed. Route to a dedicated
-      // screen instead of "error" — retrying handleSubmitScore here would
-      // call submitGameResult again and revert (session already closed).
-      console.error("DB sync failed after successful on-chain submission:", err);
-      setSubmitError(err.message || "Your score was confirmed on-chain, but saving it to your profile failed.");
-      setSubmitStatus("syncFailed");
+      console.error("Couldn't save the score:", err);
+      setSubmitError(friendlyHubError(err));
+      setSubmitStatus("error");
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  // Retries ONLY the database write for a score that already succeeded
-  // on-chain. Never touches the contract.
-  const handleRetrySync = async () => {
-    if (!lastSubmissionRef.current) {
-      setSubmitError("Nothing to retry — please play a new game.");
-      setSubmitStatus("error");
-      return;
-    }
-
-    setIsSubmitting(true);
-    setSubmitStatus("indexing");
-
-    try {
-      const added = await syncScoreToBackend(lastSubmissionRef.current);
-      setPointsAwarded(added);
-      setSubmitStatus("success");
-      setIsDisabled(false);
-    } catch (err) {
-      console.error("Retry sync failed:", err);
-      setSubmitError(err.message || "Sync failed again. Your score is still safely recorded on-chain.");
-      setSubmitStatus("syncFailed");
-      setIsDisabled(true);
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  // ── AUTO-SUBMIT: fire the ledger tx the moment a run ends, no button ────
+  // ── AUTO-SUBMIT: save the moment a game ends, no button ─────────────────
   useEffect(() => {
     if ((gameState === "GAME_OVER" || gameState === "VICTORY") && submitStatus === "idle" && !isSubmitting) {
       handleSubmitScore();
@@ -461,23 +137,11 @@ export default function Mxfishing() {
   const bottomControlSpace = gameState === "PLAYING" && isPortrait ? 140 : 0;
 
   const startButtonLabel = () => {
-    if (isStuckSession) {
-      if (clearStatus === "requesting") return "REQUESTING CLEAR SIGNATURE...";
-      if (clearStatus === "clearing") return "CLEARING SESSION...";
-      return "CLEAR STUCK SESSION";
-    }
-    if (submitStatus === "connecting") return "CONNECTING WALLET...";
-    if (submitStatus === "initializing_session") return "APPROVE TX...";
-    if (submitStatus === "waiting_session_confirm") return "REGISTERING ON HEMI...";
+    if (submitStatus === "initializing_session") return (hubStepLabel("start", hub.starting) || "Starting...").toUpperCase();
     return "START GAME";
   };
 
-  const startButtonDisabled =
-    submitStatus === "connecting" ||
-    submitStatus === "initializing_session" ||
-    submitStatus === "waiting_session_confirm" ||
-    clearStatus === "requesting" ||
-    clearStatus === "clearing";
+  const startButtonDisabled = submitStatus === "initializing_session";
 
   return (
     <div
@@ -492,8 +156,9 @@ export default function Mxfishing() {
       {gameState !== "PLAYING" && (
         <div className="absolute top-4 right-4 z-[60]">
           {walletAddress ? (
-            <div className="bg-white/10 backdrop-blur-md px-4 py-2 rounded-full border border-white/20 text-xs font-mono text-blue-300 shadow-md">
-              Connected: {walletAddress.slice(0, 6)}...{walletAddress.slice(-4)}
+            <div className="flex items-center gap-3 bg-black/50 backdrop-blur-md px-4 py-2 rounded-full border border-white/20 text-xs shadow-md">
+              <span className="font-mono text-blue-300">{walletAddress.slice(0, 6)}...{walletAddress.slice(-4)}</span>
+              <PlayWithBadge />
             </div>
           ) : (
             <button
@@ -592,18 +257,15 @@ export default function Mxfishing() {
 
             {submitStatus === "error_starting" && (
               <div className="text-xs text-red-400 font-bold max-w-md bg-red-950/40 p-3 rounded-lg border border-red-500/20 mb-4 text-center">
-                🚫 Session Registration Error: {submitError}
+                🚫 Couldn't start the game: {submitError}
               </div>
             )}
 
             <button
-              onClick={isStuckSession ? handleClearStuckSession : handleStart}
+              onClick={handleStart}
               onMouseEnter={playHoverSound}
               disabled={startButtonDisabled}
-              className={`px-8 py-3 md:px-12 md:py-4 text-white font-bold rounded-full transition-all duration-300 text-sm md:text-xl tracking-wide hover:-translate-y-1 active:translate-y-0 disabled:opacity-80 ${isStuckSession
-                  ? "bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 shadow-[0_0_20px_rgba(245,158,11,0.5)] hover:shadow-[0_0_30px_rgba(245,158,11,0.8)]"
-                  : "bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-400 hover:to-blue-500 shadow-[0_0_20px_rgba(59,130,246,0.5)] hover:shadow-[0_0_30px_rgba(59,130,246,0.8)]"
-                }`}
+              className="px-8 py-3 md:px-12 md:py-4 text-white font-bold rounded-full transition-all duration-300 text-sm md:text-xl tracking-wide hover:-translate-y-1 active:translate-y-0 disabled:opacity-80 bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-400 hover:to-blue-500 shadow-[0_0_20px_rgba(59,130,246,0.5)] hover:shadow-[0_0_30px_rgba(59,130,246,0.8)]"
               style={{ touchAction: "manipulation" }}
             >
               {startButtonLabel()}
@@ -645,63 +307,16 @@ export default function Mxfishing() {
           <div className="w-full max-w-sm mb-6">
             {submitStatus === "success" && (
               <div className="bg-green-500/10 border border-green-500/30 rounded-2xl p-4 text-center">
-                <p className="text-green-400 font-bold text-sm">🎉 SCORE SECURED ON LEDGER!</p>
+                <p className="text-green-400 font-bold text-sm">🎉 SCORE SAVED ON CHAIN!</p>
                 <p className="text-xs text-white/80 mt-1">
-                  Multiplier applied! Added <strong className="text-yellow-400">+{pointsAwarded}</strong> points to profile.
+                  It counts toward your daily tasks.
                 </p>
-                {txHash && (
-                  <a
-                    href={`https://explorer.hemi.xyz/tx/${txHash}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="block text-[10px] font-mono text-blue-300 hover:underline mt-2"
-                  >
-                    Tx: {txHash.slice(0, 10)}...{txHash.slice(-8)}
-                  </a>
-                )}
               </div>
             )}
 
-            {submitStatus === "syncFailed" && (
-              <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex flex-col items-center gap-3 text-center">
-                <p className="text-amber-400 font-bold text-xs uppercase tracking-wider">Score Confirmed, Profile Sync Failed</p>
-                <p className="text-xs text-white/70 leading-snug">
-                  Your entry fee and score are already final on-chain. Only saving the result to your profile/leaderboard failed.
-                  {submitError ? ` (${submitError})` : ""}
-                </p>
-                {txHash && (
-                  <a
-                    href={`https://explorer.hemi.xyz/tx/${txHash}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[10px] font-mono text-blue-300 hover:underline"
-                  >
-                    Tx: {txHash.slice(0, 10)}...{txHash.slice(-8)}
-                  </a>
-                )}
-                <div className="flex gap-2 w-full mt-1">
-                  <button
-                    onClick={() => setSubmitStatus("success")}
-                    className="flex-1 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[11px] font-semibold uppercase tracking-wide"
-                  >
-                    Continue Without Syncing
-                  </button>
-                  <button
-                    onClick={handleRetrySync}
-                    disabled={isSubmitting}
-                    className="flex-1 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-zinc-950 rounded-lg text-[11px] font-bold uppercase tracking-wide"
-                  >
-                    Retry Sync
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {submitStatus !== "success" && submitStatus !== "syncFailed" && (
+            {submitStatus !== "success" && (
               <div className="bg-white/5 border border-white/10 rounded-2xl p-4 flex flex-col items-center justify-center gap-3">
-                {submitStatus === "generating" && <div className="text-xs text-blue-300 animate-pulse font-semibold">Step 1: Requesting Server Signature...</div>}
-                {submitStatus === "signing" && <div className="text-xs text-indigo-300 animate-pulse font-semibold">Step 2: Sign score submission tx to Hemi...</div>}
-                {submitStatus === "indexing" && <div className="text-xs text-yellow-300 animate-pulse font-semibold">Step 3: Indexing Ledger Confirmation...</div>}
+                {submitStatus === "generating" && <div className="text-xs text-blue-300 animate-pulse font-semibold">{hubStepLabel("save", hub.saving) || "Saving your score..."}</div>}
                 {submitStatus === "error" && (
                   <>
                     <div className="text-xs text-red-400 font-semibold text-center leading-snug">Error: {submitError}</div>
@@ -710,12 +325,12 @@ export default function Mxfishing() {
                       disabled={isSubmitting}
                       className="w-full py-3 bg-gradient-to-r from-yellow-500 to-amber-500 hover:from-yellow-400 hover:to-amber-400 text-zinc-950 font-extrabold rounded-xl transition-all duration-300 text-xs uppercase tracking-wider shadow-lg hover:-translate-y-0.5 active:translate-y-0"
                     >
-                      Retry Ledger Submission
+                      Retry Save
                     </button>
                   </>
                 )}
                 {submitStatus === "idle" && (
-                  <div className="text-xs text-zinc-400 font-semibold">Preparing to submit score...</div>
+                  <div className="text-xs text-zinc-400 font-semibold">Getting the save ready...</div>
                 )}
               </div>
             )}
@@ -724,7 +339,6 @@ export default function Mxfishing() {
           <button
             onClick={handleStart}
             onMouseEnter={playHoverSound}
-            disabled={isDisabled}
             className="px-8 py-3 cursor-pointer bg-white/10 hover:bg-white/20 text-white border border-white/30 font-bold rounded-full transition-all duration-300 text-xs uppercase tracking-widest hover:-translate-y-1 active:translate-y-0"
           >
             Try Again
@@ -767,63 +381,16 @@ export default function Mxfishing() {
           <div className="w-full max-w-sm mb-6">
             {submitStatus === "success" && (
               <div className="bg-green-500/10 border border-green-500/30 rounded-2xl p-4 text-center shadow-md">
-                <p className="text-green-400 font-bold text-sm">🎉 SCORE SECURED ON LEDGER!</p>
+                <p className="text-green-400 font-bold text-sm">🎉 SCORE SAVED ON CHAIN!</p>
                 <p className="text-xs text-white/80 mt-1">
-                  Multiplier applied! Added <strong className="text-yellow-400">+{pointsAwarded}</strong> points to profile.
+                  It counts toward your daily tasks.
                 </p>
-                {txHash && (
-                  <a
-                    href={`https://explorer.hemi.xyz/tx/${txHash}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="block text-[10px] font-mono text-blue-300 hover:underline mt-2"
-                  >
-                    Tx: {txHash.slice(0, 10)}...{txHash.slice(-8)}
-                  </a>
-                )}
               </div>
             )}
 
-            {submitStatus === "syncFailed" && (
-              <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex flex-col items-center gap-3 text-center">
-                <p className="text-amber-400 font-bold text-xs uppercase tracking-wider">Score Confirmed, Profile Sync Failed</p>
-                <p className="text-xs text-white/70 leading-snug">
-                  Your entry fee and score are already final on-chain. Only saving the result to your profile/leaderboard failed.
-                  {submitError ? ` (${submitError})` : ""}
-                </p>
-                {txHash && (
-                  <a
-                    href={`https://explorer.hemi.xyz/tx/${txHash}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[10px] font-mono text-blue-300 hover:underline"
-                  >
-                    Tx: {txHash.slice(0, 10)}...{txHash.slice(-8)}
-                  </a>
-                )}
-                <div className="flex gap-2 w-full mt-1">
-                  <button
-                    onClick={() => setSubmitStatus("success")}
-                    className="flex-1 py-2 bg-white/10 hover:bg-white/20 text-white rounded-lg text-[11px] font-semibold uppercase tracking-wide"
-                  >
-                    Continue Without Syncing
-                  </button>
-                  <button
-                    onClick={handleRetrySync}
-                    disabled={isSubmitting}
-                    className="flex-1 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-zinc-950 rounded-lg text-[11px] font-bold uppercase tracking-wide"
-                  >
-                    Retry Sync
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {submitStatus !== "success" && submitStatus !== "syncFailed" && (
+            {submitStatus !== "success" && (
               <div className="bg-black/20 border border-yellow-500/20 rounded-2xl p-4 flex flex-col items-center justify-center gap-3">
-                {submitStatus === "generating" && <div className="text-xs text-blue-300 animate-pulse font-semibold">Step 1: Requesting Server Signature...</div>}
-                {submitStatus === "signing" && <div className="text-xs text-indigo-300 animate-pulse font-semibold">Step 2: Sign score submission tx to Hemi...</div>}
-                {submitStatus === "indexing" && <div className="text-xs text-yellow-300 animate-pulse font-semibold">Step 3: Indexing Ledger Confirmation...</div>}
+                {submitStatus === "generating" && <div className="text-xs text-blue-300 animate-pulse font-semibold">{hubStepLabel("save", hub.saving) || "Saving your score..."}</div>}
                 {submitStatus === "error" && (
                   <>
                     <div className="text-xs text-red-400 font-semibold text-center leading-snug">Error: {submitError}</div>
@@ -832,12 +399,12 @@ export default function Mxfishing() {
                       disabled={isSubmitting}
                       className="w-full py-3 bg-gradient-to-r from-yellow-400 to-amber-500 hover:from-yellow-300 hover:to-amber-400 text-zinc-950 font-black rounded-xl transition-all duration-300 text-xs uppercase tracking-wider shadow-lg hover:-translate-y-0.5 active:translate-y-0"
                     >
-                      Retry Ledger Submission
+                      Retry Save
                     </button>
                   </>
                 )}
                 {submitStatus === "idle" && (
-                  <div className="text-xs text-zinc-400 font-semibold">Preparing to submit score...</div>
+                  <div className="text-xs text-zinc-400 font-semibold">Getting the save ready...</div>
                 )}
               </div>
             )}

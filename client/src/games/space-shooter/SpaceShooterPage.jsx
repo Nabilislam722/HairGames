@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { gsap } from 'gsap';
-import { useWeb3 } from '@/lib/web3';
+import { useAccount } from 'wagmi';
+import { HUB_ADDRESS, friendlyHubError, useHubRun } from '@/lib/hub';
 import { CANVAS_WIDTH, CANVAS_HEIGHT } from './lib/constants';
 import { createInitialState, startGame, tick } from './lib/engine';
 import LevelSelect from './components/LevelSelect';
@@ -26,7 +27,6 @@ import {
 import { drawAsteroid } from './lib/asteroids';
 
 // Constants
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3000";
 const WEN_PHRASES  = ['WEN', 'WEN!', 'W E N', '🚀 WEN', 'WEN 💥', 'ser WEN?', '‼ WEN ‼', 'SOON™'];
 const CONFETTI_CFG = Array.from({ length: 55 }, (_, i) => ({
   id: i, left: (i * 137.5) % 100,
@@ -185,11 +185,11 @@ function LevelCompleteOverlay({ level, score, isConnected, submitStatus, submitE
   const btnV  = { hidden:{ opacity:0,y:10 }, visible:{ opacity:1,y:0,transition:{ delay:0.95,duration:0.3 } }, hover:{ scale:1.04, boxShadow:'0 0 24px rgba(0, 204, 255, 0.5)' }, tap:{ scale:0.97 } };
 
   const statusColor = { pending:'#ffdd00', success:'#00ffcc', error:'#ff4466' };
-  const statusMsg   = submitStatus === 'pending' ? '⏳ Submitting score safely on-chain...'
-    : submitStatus === 'success'                 ? '✅ Score locked permanently on-chain!'
-    : submitStatus === 'error'                   ? `❌ ${submitError ?? 'Submission failed'}`
-    : isConnected                                ? '🔗 Preparing transaction window...'
-    : '⚠ Connect your wallet to store your highscore on-chain';
+  const statusMsg   = submitStatus === 'pending' ? '⏳ Saving your score on chain...'
+    : submitStatus === 'success'                 ? '✅ Score saved on chain. It counts toward your daily tasks!'
+    : submitStatus === 'error'                   ? `❌ ${submitError ?? 'The save failed'}`
+    : isConnected                                ? '🔗 Getting the save ready...'
+    : '⚠ Connect your wallet to save your score on chain';
 
   const isPending = submitStatus === 'pending';
 
@@ -318,8 +318,19 @@ export default function GameWrapper() {
 
 // Canvas game
 
+// On HairGames Hub V2 (lib/hub.js): every start opens a run, and a completed level saves its score, checked
+// by the server (services/reportedGames.js), with no HP of its own: it counts toward daily tasks.
+const SESSION_PATH = '/api/hub/game/default_legacy/session';
+const VERIFY_PATH = '/api/hub/game/default_legacy/verify';
+
 function GameCanvas({ startLevel, onBackToMap }) {
-  const { address, isConnected, submitGuess } = useWeb3();
+  const { address, isConnected } = useAccount();
+  const hub = useHubRun('default_legacy');
+  const hubRef = useRef(hub); // a new object every render; callbacks read the latest through this
+  hubRef.current = hub;
+  const connectedRef = useRef(isConnected);
+  connectedRef.current = isConnected && !!HUB_ADDRESS;
+  const runRef = useRef(null); // the open run: { startedAt, promise }
 
   const canvasRef     = useRef(null);
   const stateRef      = useRef(createInitialState());
@@ -357,17 +368,28 @@ function GameCanvas({ startLevel, onBackToMap }) {
     });
   }, []);
 
+  // Opens a run on the hub for the play that's starting (nothing to do without a wallet).
+  const openRun = useCallback(() => {
+    if (!connectedRef.current) return null;
+    const run = { startedAt: Date.now() };
+    run.promise = hubRef.current.start({ params: 0, sessionPath: SESSION_PATH }).then(() => hubRef.current.dismissStart());
+    run.promise.catch(() => {}); // a failed start is tried again when the level is saved
+    runRef.current = run;
+    return run;
+  }, []);
+
   const startOrRestartGame = useCallback(() => {
     stateRef.current = startGame(stateRef.current, startLevelRef.current);
     wenTextsRef.current = []; shockwavesRef.current = [];
     bigWenRef.current = { active:false,age:0,maxAge:1100 };
     setShowLevelComplete(false); setSubmitStatus(null); setSubmitError(null);
     hasSubmittedRef.current = false; // Reset submission execution lock barrier
-  }, []);
+    openRun();
+  }, [openRun]);
 
-  // On-chain score submission
-  const submitScore = useCallback(async (score) => {
-    if (!isConnected || !address) return;
+  // Saves a completed level's score on the hub.
+  const submitScore = useCallback(async (score, level) => {
+    if (!isConnected || !address || !HUB_ADDRESS) return;
 
     if (hasSubmittedRef.current) return;
     hasSubmittedRef.current = true;
@@ -375,31 +397,32 @@ function GameCanvas({ startLevel, onBackToMap }) {
     const points = Math.min(Math.round(score), 65535);
     setSubmitStatus('pending'); setSubmitError(null);
     try {
-      const receipt = await submitGuess(points);
-      if (receipt.status !== 'success') throw new Error('Transaction reverted');
-
-      const res = await fetch(`${API_BASE}/api/points/add`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wallet: address, txHash: receipt.transactionHash, score: points, gameId: "default_legacy" }),
+      let run = runRef.current;
+      try { await run?.promise; } catch { run = null; }
+      if (!run) {
+        run = openRun();
+        await run.promise;
+      }
+      runRef.current = null;
+      await hubRef.current.save({
+        verifyPath: VERIFY_PATH,
+        body: { result: { score: points, level, durationMs: Date.now() - run.startedAt } },
       });
-      if (!res.ok) throw new Error((await res.json())?.error ?? 'API error');
-
+      hubRef.current.dismissSave();
       setSubmitStatus('success');
     } catch (err) {
-      console.error('Score submit:', err);
-      // Unlock if error is recoverable, keeping it locked prevents user loop exploitation
+      console.error('Score save:', err);
       setSubmitStatus('error');
-      setSubmitError(err?.shortMessage ?? err?.message ?? 'Unknown error');
+      setSubmitError(friendlyHubError(err));
     }
-  }, [isConnected, address, submitGuess]);
+  }, [isConnected, address, openRun]);
 
   // Kick off submission safely exactly once when overlay mounts
   useEffect(() => {
     if (showLevelComplete && completedScore > 0 && !hasSubmittedRef.current) {
-      submitScore(completedScore);
+      submitScore(completedScore, completedLevel);
     }
-  }, [showLevelComplete, completedScore, submitScore]);
+  }, [showLevelComplete, completedScore, completedLevel, submitScore]);
 
   // Return to map — carry status as toast if needed
   const handleReturnToMap = useCallback(() => {

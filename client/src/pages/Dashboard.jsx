@@ -108,7 +108,7 @@ function scrollToId(id) {
   document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-/* ─── Pieces ─────────────────────────────────────────────────────────── */
+/* Pieces */
 
 function PlayerHeader({ address, points, multiplier, rank }) {
   const level = getLevelInfo(points);
@@ -259,9 +259,28 @@ function DrawNote({ bitcoin, resetsAt }) {
   );
 }
 
+// Above today's tasks when the player can't play with a game session: daily tasks count only games
+// started with one (backend/services/hubRuns.js). The button leads to the session bar, or switches back
+// to the session key.
+function SessionNeeded({ session }) {
+  const active = session.status === "active";
+  const toKey = active && session.playWith === "wallet";
+  const label = toKey ? "Use my session key" : active ? "Add funds" : session.status === "expired" ? "Renew session" : "Start a session";
+  return (
+    <p className="tk-note">
+      Daily tasks count only games played with a game session.
+      <button type="button" className="btn btn-sm btn-g" onClick={() => (toKey ? session.setPlayWith("session") : scrollToId("game-session"))}>
+        {label}
+      </button>
+    </p>
+  );
+}
+
 // Today's tasks (drawn by the backend every UTC day) and the one-time bonus tasks.
 function TasksPanel({ address, questSteps, onAction, onClaim, onPoints }) {
   const daily = useDailyTasks(address);
+  const session = useGameSession();
+  const needsSession = Boolean(address) && session.enabled && !session.usesKey && !session.loading;
   const [tab, setTab] = useState(null); // null until the player picks one
   const [celebrating, setCelebrating] = useState(null); // the task whose claim just went through
   const hasDaily = daily.loading || daily.error || daily.tasks.length > 0;
@@ -318,7 +337,7 @@ function TasksPanel({ address, questSteps, onAction, onClaim, onPoints }) {
       </p>
     );
   } else {
-    content = daily.tasks.map(t => (
+    content = [needsSession && <SessionNeeded key="session" session={session} />, ...daily.tasks.map(t => (
       <DailyTask
         key={t.id}
         task={t}
@@ -327,7 +346,7 @@ function TasksPanel({ address, questSteps, onAction, onClaim, onPoints }) {
         error={daily.claimErrors[t.id]}
         onClaim={() => claimDaily(t)}
       />
-    ));
+    ))];
   }
 
   return (

@@ -1395,6 +1395,22 @@
   margin: 0;
 }
 
+/* Switch between the session key and the wallet: a quiet text button under the controls */
+.sb-switch {
+  justify-self: center;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--hg-muted);
+  cursor: pointer;
+}
+
+.sb-switch:hover:not(:disabled) {
+  color: #fff;
+  text-decoration: underline;
+}
+
 /* Animations */
 @keyframes hg-spin {
   to { transform: rotate(360deg); }

@@ -6,7 +6,6 @@ export const MAX_HP_PER_PLAY = 3000;
 const HP_SCALE = {
   racing_game: 0.2,
   proof_of_patience: 0.2,
-  candy_cascade: 0.2,
   space_huggers: 0.3,
 };
 

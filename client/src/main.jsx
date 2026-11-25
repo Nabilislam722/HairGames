@@ -9,6 +9,7 @@ import { hemi } from "./lib/hemi";
 import { http } from "wagmi";
 import { Web3Provider } from "./lib/web3";
 import { GameSessionProvider } from "./lib/gameSession";
+import { PlayGate } from "./components/arena/PlayGate";
 import "@rainbow-me/rainbowkit/styles.css";
 
 
@@ -35,6 +36,7 @@ ReactDOM.createRoot(document.getElementById("root")).render(
         <Web3Provider>
           <GameSessionProvider>
             <App />
+            <PlayGate />
           </GameSessionProvider>
         </Web3Provider>
       </RainbowKitProvider>

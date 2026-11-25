@@ -28,10 +28,11 @@ HairGames/
 ├── backend/                 Express API (port 3000)
 │   ├── server.js            Entry point
 │   ├── config/              Database, RPC provider, contract addresses
-│   ├── controllers/         Request handlers (auth, games, points, stats, daily tasks, Candy Cascade, Moto Rush)
+│   ├── controllers/         Request handlers (auth, hub games, points, stats, daily tasks, the race config)
 │   ├── models/              Mongoose models
 │   ├── routes/              Route definitions, mounted under /api
-│   └── services/            NFT indexer, daily task draw, Candy Cascade and Moto Rush replay and signing
+│   └── services/            NFT and hub indexers, daily task draw, hub signing, the replayed games' engines
+│                            (Candy Cascade, Moto Rush, Pixel Fighters) and the other games' result checks
 ├── contract/                Hardhat project: Solidity game contracts, deploy scripts and tests
 └── docs/                    Guides like this one
 ```
@@ -59,7 +60,7 @@ games/<game-name>/
 | `racing` | `/game/race_car` |
 | `fishing` | `/game/fishing_game` |
 
-To add a game, create a folder with that shape, register its page in `client/src/App.jsx`, and add it to `GAMES` in `client/src/lib/games.js` (with its contract, so its plays show up on the Dashboard). The navbar and Dashboard both read that list.
+To add a game, create a folder with that shape, register its page in `client/src/App.jsx`, and add it to `GAMES` in `client/src/lib/games.js`. The navbar and Dashboard both read that list. To save its plays, list it on the hub (see [Hub backend](#hub-backend)): its number in `HUB_GAMES` (`client/src/lib/hub.js`) and `HUB.GAMES` (`backend/config/constants.js`), and a `hubId` in `GAMES` when its hub id isn't its `id` (so Recent plays can name its runs).
 
 Space Huggers, Candy Cascade and Moto Rush are standalone games served from `client/public/` and embedded in an iframe by their page.
 
@@ -194,23 +195,9 @@ The old `MotoRush` contract is retired: `/api/moto-rush/session` and `/verify` a
 
 ## HP per play
 
-Games on HairGames Hub V2 (Moto Rush, Candy Cascade and Pixel Fighters) pay no HP per play: [daily tasks](#daily-tasks) pay for their plays and playtime.
+No game pays HP per play. Every game saves its plays on HairGames Hub V2, and [daily tasks](#daily-tasks) pay HP for plays and playtime, counting only games played with a [game session](#playing-on-the-hub). A game's score is saved with its run on the hub; it isn't HP.
 
-For the other games, `POST /api/points/add` turns the score in a confirmed transaction into HP, then applies the player's NFT multiplier:
-
-- **Each game** pays at most 3,000 HP a play (`GAME_HP` in `backend/config/constants.js`), and the score a game shows is the HP the play earns:
-  - Games whose score the server checks or works out keep it on chain unchanged; the server multiplies it by the game's scale, and the game shows it already scaled (`client/src/lib/hp.js`).
-  - Games whose score comes straight from the browser keep their points small in the game itself and stop the score at 3,000.
-
-| Game (`gameId`) | How | A top run |
-|---|---|---|
-| Need for Hair (`racing_game`) | scale 0.2 | 15,000 on chain, 3,000 HP |
-| Proof of Patience (`proof_of_patience`) | scale 0.2 | 15,000 on chain, 3,000 HP |
-| Space Huggers (`space_huggers`) | scale 0.3 | about 9,750 on chain for a full level from level 10 on, 2,925 HP |
-| Max Prø Fishing (`fishing_party`) | points in the game, stops at 3,000 | 3,000 |
-| Max Fruit Slicer (`fruit_ninja`) | points in the game, stops at 3,000 | 3,000 |
-| Void Striker (`default_legacy`) | points in the game, stops at 3,000 | 3,000 |
-
+`POST /api/points/add` and `POST /api/points/verify`, which paid HP for a play on the older per-game contracts, answer 410. HP already paid that way stays in the players' points and history.
 
 ## Daily tasks
 
@@ -238,7 +225,7 @@ db.dailytasks.insertOne({
 | `reward` | HP paid when the task is claimed. Required |
 | `game` | The game whose plays count: a `gameId` from `ECOSYSTEM_CONTRACTS` in `backend/config/constants.js`, or `"any"` (the default) for every game |
 | `playCount` | Plays needed in the day. Give this or `playMinutes`, not both |
-| `playMinutes` | Minutes of verified play needed in the day. Only hub games have verified playtime, so `game` must be one of `HUB.LIVE` (`moto_rush`, `pixel_fighter`, `candy_cascade`) or `"any"` (the minutes of every hub game together). See [Playtime](#playtime) |
+| `playMinutes` | Minutes of verified play needed in the day, in one game or, with `"any"`, in every game together. Every game is on the hub (`HUB.LIVE`), so every game has verified playtime. See [Playtime](#playtime) |
 | `boost` | Draw weight, 1 by default: a task with boost 3 is three times as likely to be drawn as one with boost 1, and shows a Boosted badge. Use it to promote a new game |
 | `active` | `false` keeps the task out of future draws. A task without the field counts as active |
 
@@ -264,9 +251,8 @@ The Dashboard links the block on mempool.space, and anyone can redo the draw fro
 
 ### Progress and claiming
 
-- **A play is a saved game:**
-  - on the older per-game contracts, a save that `/api/points/add` accepts, even one that pays 0 HP;
-  - on the hub, a saved run (`RunSaved`), which pays no HP by itself.
+- **Only games played with a game session count** (`hubActivityOn` in `backend/services/hubRuns.js`): a run counts if its `startRun` was sent by a session key, not the wallet. The hub only takes a start from the player or a key live for them, so the run's `sender` tells them apart. A game played with the wallet is saved, but counts toward no task, for plays or minutes. A session game whose save the wallet had to send (the key ran low) still counts.
+- **A play is a saved run on the hub** (`RunSaved`), in any game.
 - **Minutes are verified hub playtime** (see [Playtime](#playtime)), rounded down to whole minutes.
 - **Only the current UTC day counts.**
 - **`GET /api/tasks/daily?wallet=0x…`** returns today's tasks. Each has a `unit` (`"plays"` or `"minutes"`), a `goal`, the wallet's `progress` (capped at the goal) and whether it's `claimed`. `playCount` and `plays` repeat the goal and progress for the current Dashboard.
@@ -279,7 +265,7 @@ The Dashboard links the block on mempool.space, and anyone can redo the draw fro
 
 ## HairGames Hub V2 and game sessions
 
-Two contracts in `contract/contracts/`, `HairGamesSessionRegistry` (in `SessionRegistry.sol`) and `HairGamesHubV2`, replace the per-game contracts for new play, so players can play without a wallet popup for every transaction. Both are deployed on Hemi mainnet: the hub at `0x1758E07a53dec67624994785Be89294f7d513860` and the registry at `0x7c46c9B8DD81eb8388F39763C1737De2AEDAd681`. Moto Rush, Candy Cascade and Pixel Fighters play on them (see [Hub backend](#hub-backend) and [Playing on the hub](#playing-on-the-hub)).
+Two contracts in `contract/contracts/`, `HairGamesSessionRegistry` (in `SessionRegistry.sol`) and `HairGamesHubV2`, replace the per-game contracts for new play, so players can play without a wallet popup for every transaction. Both are deployed on Hemi mainnet: the hub at `0x1758E07a53dec67624994785Be89294f7d513860` and the registry at `0x7c46c9B8DD81eb8388F39763C1737De2AEDAd681`. Every game plays on them (see [Hub backend](#hub-backend) and [Playing on the hub](#playing-on-the-hub)).
 
 Both are compiled with Solidity 0.8.39, the latest stable release, with 1,000,000 optimizer runs for cheap calls. This is a per-file override in `hardhat.config.js`:
 
@@ -338,9 +324,12 @@ The deployer starts with every role.
 
 ### Hub backend
 
-The live hub games are `HUB.LIVE` in `backend/config/constants.js`: Moto Rush, Pixel Fighters and Candy Cascade. `HUB` also holds the contract addresses, the block the indexer starts from, and the game numbers, which must match the deployed hub's.
+Every game is live on the hub (`HUB.LIVE` in `backend/config/constants.js`). `HUB` also holds the contract addresses, the block the indexer starts from, and the game numbers, which must match the deployed hub's. There are two kinds of hub game:
 
-**A run, step by step** (`backend/controllers/hubController.js`):
+- **Replayed games** (Moto Rush, Candy Cascade, Pixel Fighters): the server replays the recorded inputs with the game's own engine, so a result can't be faked.
+- **Reported games** (Proof of Patience, Max Fruit Slicer, Void Striker, Space Huggers, Need for Hair, Max Prø Fishing): the page reports the result, and the server checks it before signing. See [Reported games](#reported-games).
+
+**A replayed game's run, step by step** (`backend/controllers/hubController.js`):
 
 1. The game sends `startRun(game, params)` to the hub, usually from the player's session key. For Moto Rush and Candy Cascade, `params` is the level; for Pixel Fighters, it's the CPU level (0 easy, 1 normal, 2 hard).
 2. **`POST /api/hub/<game>/session`** `{ wallet, startTxHash }` (Pixel Fighters also sends `p1`, the player's fighter) checks that transaction, even while it's pending:
@@ -355,13 +344,19 @@ The live hub games are `HUB.LIVE` in `backend/config/constants.js`: Moto Rush, P
    - Once the start is mined, it signs the replayed result for that run, with `notBefore` set to the run's start plus the replayed length (for Candy Cascade, which has no clock, 0.5 seconds per move). `deadline` is 30 minutes after `notBefore` or after now, whichever is later. Asking again returns the same result with a fresh signature.
 4. The game sends `submitRun` with that signature, then reports the transaction to **`POST /api/hub/saved`** `{ wallet, txHash }`, so progress moves on at once.
 
-Hub games pay no HP per play; daily tasks pay HP for plays and playtime.
+Hub games pay no HP per play; daily tasks pay HP for plays and playtime, from games played with a session.
 
 **Result data.** `details` is ABI-encoded per game (`DETAILS` in `backend/services/hub.js`):
 
 - **Moto Rush:** `(uint16 level, uint32 timeMs, uint8 stars, uint8 bike)`. The score is the time in ms.
 - **Pixel Fighters:** `(uint8 difficulty, bool won, uint32 durationMs)`.
 - **Candy Cascade:** `(uint16 level, uint8 stars, uint8 movesLeft, uint16 moves)`, with stars 0 for a lost level. The score is the game's score.
+- **Proof of Patience:** `(uint32 survivalSeconds, uint32 answered, uint32 shots, uint32 hits)`.
+- **Max Fruit Slicer:** `(uint32 levelReached, uint32 fruitsSliced, uint32 durationMs)`.
+- **Void Striker:** `(uint16 level, uint32 durationMs)`.
+- **Space Huggers:** `(uint16 level, uint32 kills, uint8 livesRemaining, uint32 durationMs)`.
+- **Need for Hair:** `(uint32 timeMs)`.
+- **Max Prø Fishing:** `(uint32 totalFish, uint32 durationMs)`.
 
 **The hub indexer** (`backend/services/hubIndexer.js`, started by `server.js`) works like the NFT indexer:
 
@@ -378,31 +373,67 @@ Hub games pay no HP per play; daily tasks pay HP for plays and playtime.
 
 **`GET /api/hub/runs?wallet=0x…&days=14`** lists a wallet's recent runs (game, start and save transactions, times, result) for the site's Recent plays.
 
-The old per-game routes, `/api/candy-cascade/*`, `/api/moto-rush/*` and `/api/pixel-fighter/*` (`session` and `verify`), answer 410 with "reload the page": their contracts paid HP per play.
+The old per-game routes answer 410 with "reload the page": `/api/candy-cascade/*`, `/api/moto-rush/*` and `/api/pixel-fighter/*` (`session` and `verify`), the signing routes `/api/race/signature`, `/api/fishing/signature`, `/api/fruitninja/signature` and `/api/proof-of-patience/signature`, and `/api/points/verify` and `/api/points/add`. `GET /api/race/config` stays for the race's settings. Every game's sessions live in `hubsessions`; the old per-game collections (`candysessions`, `motosessions`, `pixelfightersessions`) are no longer used and can be dropped.
+
+#### Reported games
+
+The six games the server can't replay report their result, and `backend/services/reportedGames.js` checks it, as their old signing endpoints did:
+
+1. The page sends `startRun(game, 0)`, then **`POST /api/hub/game/<gameId>/session`** `{ wallet, startTxHash }`, with the same start checks as a replayed game.
+2. When the play ends, **`POST /api/hub/game/<gameId>/verify`** `{ wallet, sessionId, result }`:
+   - The game's `check` reads every field (whole numbers in range) and works out the score. The score saved on chain never comes from the browser as is.
+   - A result that fails is refused for good: its run can't be saved, and it's logged as `reported_result_rejected`.
+   - The play time the run can earn (`playedSeconds`) is the reported length, but at most the time since the start was mined plus 30 seconds, and at most an hour. `notBefore` is the start plus that time, less 30 seconds.
+3. `submitRun`, then `/api/hub/saved`, as for every hub game.
+
+| Game (`gameId`) | `result` | Checks | Score |
+| --- | --- | --- | --- |
+| Proof of Patience (`proof_of_patience`) | `score`, `survivalSeconds`, `answered`, `shots`, `hits` | Score at most 15,000, and at most 1.25 times what the round's answers and hits can produce. At most 8 answers and 17 shots a second, and no more hits than shots | The reported score |
+| Max Fruit Slicer (`fruit_ninja`) | `finalScore`, `levelReached`, `fruitsSliced`, `durationMs` | Score at most 3,000. At most 12 fruit a second | The reported score |
+| Void Striker (`default_legacy`), a run per level | `score`, `level`, `durationMs` | Score at most 65,535 | The reported score |
+| Space Huggers (`space_huggers`), a run per level | `level`, `kills`, `livesRemaining`, `durationMs` | At most 10,000 kills and 99 lives | Kills × 30 + lives × 100 |
+| Need for Hair (`racing_game`) | `timeTakenMs` | 5 seconds to 30 minutes | `RACE_INITIAL_POINTS` (15,000) less `RACE_POINTS_DECREMENT_PER_SECOND` (50) a whole second |
+| Max Prø Fishing (`fishing_party`) | `finalScore`, `totalFish`, `durationMs` | Score at most 3,000. At most 5 fish a second | The reported score |
+
+These checks stop impossible results, not every cheat: someone who scripts the browser can still report a plausible score. Only the replayed games can't be faked that way.
 
 #### Playtime
 
 Only saved runs earn playtime. The points in time are the run's start, its valid checkpoints and its save:
 
 - **Gaps:** each gap between two points counts if it's 30 seconds or less (`PLAYTIME.MAX_GAP_S`). A longer pause isn't play.
-- **Cap:** a run never earns more than its replayed length plus 60 seconds (`PLAYTIME.SLACK_S`). A Candy Cascade level counts 15 seconds per move as its length.
+- **Cap:** a run never earns more than its replayed length plus 60 seconds (`PLAYTIME.SLACK_S`). A Candy Cascade level counts 15 seconds per move as its length, and a reported game its checked play time (`playedSeconds`, see [Reported games](#reported-games)).
 - **Days:** time is split by UTC day, toward the day each gap ends in, and stored on the run as `activeByDay`.
 
-So a game should send a checkpoint about every 10 seconds; without checkpoints, only a run shorter than 30 seconds earns playtime. **`GET /api/hub/playtime?wallet=0x…&day=YYYY-MM-DD`** returns saved runs and seconds per game for a day (today by default), and `GET /api/hub/config` returns the addresses, game numbers and live games.
+So a game should send a checkpoint about every 10 seconds; without checkpoints, only a run shorter than 30 seconds earns playtime. **`GET /api/hub/playtime?wallet=0x…&day=YYYY-MM-DD`** returns what counts toward daily tasks for a day (today by default): saved runs started with a session, and their seconds, per game, and `GET /api/hub/config` returns the addresses, game numbers and live games.
 
 ### Playing on the hub
 
-The site's side is `client/src/lib/gameSession.js` (session keys) and `client/src/lib/hub.js` (runs), used by the Moto Rush, Candy Cascade and Pixel Fighters pages.
+The site's side is `client/src/lib/gameSession.js` (session keys) and `client/src/lib/hub.js` (runs), used by every game page. What a run is, per game:
+
+- **Moto Rush, Candy Cascade:** a level. **Pixel Fighters:** a match.
+- **Proof of Patience:** a round, started with the Start button and saved when the round ends.
+- **Max Fruit Slicer, Max Prø Fishing, Need for Hair:** a game, saved at game over or the race's finish.
+- **Void Striker:** a level, opened as it starts and saved when it's cleared. A lost level isn't saved.
+- **Space Huggers:** a level. The first run opens as the game loads; each cleared level is saved before the game moves on, and the next level's run opens. Without a wallet, or after Skip, the game goes on without saving.
 
 **Game sessions.** On the Dashboard (or in the navbar), the player starts a session:
 
 - **Opening:** the site makes a key in the browser, the key signs its consent (`SessionConsent`), and the wallet confirms one `openSession` with the top-up. That's the only popup.
-- **While it lasts:** the key sends every start, checkpoint and save, so games play without popups. The game pages show "No popups · balance" in their header, with a switch to play with the wallet instead. When the key runs low, the header offers to add funds.
+- **While it lasts:** the key sends every start, checkpoint and save, so games play without popups. The game pages show "No popups · balance" in their header. A player can still choose to play with their wallet in the session panel (Dashboard), but those games don't count toward daily tasks.
 - **Ending:** the key closes the session itself and sends what's left back to the wallet. A session that ended on its own (it expired, or was revoked from another device) is swept back the next time the site opens.
+
+**The play choice** (`components/arena/PlayGate.jsx`, mounted once in `main.jsx`). Daily tasks count only games played with a session, so a game about to start without a working one asks first (`askToPlay` in `lib/gameSession.js`, called by `useHubRun`'s `start`):
+
+- **The main button fixes the session:** start one, renew it, add funds, or switch back to the key, whichever is missing. The game goes on as soon as the key can send.
+- **"Play with my wallet"** starts the game with the wallet: two confirmations per game, saved but not counted for tasks. The choice is remembered until the tasks reset (UTC midnight).
+- **Closing it** cancels the start ("You didn't start the game.").
+
+Without a working session, the game header shows "Wallet · not counted for tasks" with a button that opens the choice, and the Dashboard's Tasks panel shows the same rule with a button to fix it.
 
 **A run** (`useHubRun` in `lib/hub.js`):
 
-1. `startRun`, then the game's `/session`.
+1. `startRun`, then the game's `/session`. Just after a page loads, the session key isn't read yet; a start waits for it (up to 8 seconds, `SESSION_READ_WAIT_MS`), so a game that starts as its page opens doesn't fall back to a wallet popup.
 2. Once the start is mined: a checkpoint right away, then one every 10 seconds, session key only (with the wallet, each one would be a popup). Each carries a hash of the game's state (Candy Cascade's moves; Moto Rush and Pixel Fighters send none yet).
 3. When the game ends: `/verify`, a wait until the chain's clock passes `notBefore`, `submitRun`, then `/api/hub/saved`.
 
@@ -410,8 +441,8 @@ With the session key, the save shows as a small pill over the game. With the wal
 
 **Recent plays** (Profile) merges two sources:
 
-- the wallet's own transactions to the older games' contracts (from the explorer);
-- the hub runs from `/api/hub/runs`.
+- the wallet's own transactions to the older per-game contracts (from the explorer), for plays from before the hub;
+- the hub runs from `/api/hub/runs`, named by `hubId ?? id` in `GAMES`.
 
 The ETH-spent chart counts the wallet's game transactions and what it put on session keys.
 
@@ -428,7 +459,7 @@ NFTs from the collections in `CollectionConfig` raise a player's HP multiplier (
 - **Hold period:** a newly received NFT counts toward the multiplier only after `NFT_HOLD_HOURS` (default 24), so one NFT can't be passed between wallets to boost each of them. HP crediting reads the multiplier fresh from the index.
 - **Profiles:** the profile endpoint reads the index (no chain calls). At most every 10 minutes per wallet, it double-checks on-chain balances in the background and repairs any difference.
 - **Our own NFTs:** everything for them lives in `nft/`, a Hardhat project of its own kept apart from the game contracts in `contract/`. That covers contracts, deploy scripts, admin tasks, tests, and a launch kit per collection. Venom deploys with `npm run deploy:venom` in `nft/`; `nft/venom/README.md` walks through it. `nft/contracts/mocks/MockERC721.sol` holds test-only collections for indexer tests.
-- **Per-game bonuses:** a collection's optional `gameBonus` (for example `{ candy_cascade: 0.2 }`) adds to the multiplier in that game only, past the 1.5× cap, once per collection however many of its NFTs a wallet holds. The key is the `gameId` the game sends to `/api/points/add`. Give such a collection `multiplier: 1` if it shouldn't raise the regular multiplier too. Moto Rush doesn't use `gameBonus`: the Venom NFT (`nft/venom/`) adds its bonus there only on rides made on the #27 Venom (see [Moto Rush](#moto-rush)).
+- **Per-game bonuses:** a collection's optional `gameBonus` (for example `{ candy_cascade: 0.2 }`) adds to the multiplier in that game only, past the 1.5× cap, once per collection however many of its NFTs a wallet holds. The key is a `gameId` (see [Adding a task](#adding-a-task)), and the bonus applies to that game's daily tasks. Give such a collection `multiplier: 1` if it shouldn't raise the regular multiplier too. Moto Rush doesn't use `gameBonus`: the Venom NFT (`nft/venom/`) adds its bonus there only on rides made on the #27 Venom (see [Moto Rush](#moto-rush)).
 
 ## Tests
 
@@ -451,20 +482,17 @@ NFTs from the collections in `CollectionConfig` raise a player's HP multiplier (
 
 | Type | What happened |
 | --- | --- |
-| `claimed_foreign_tx` | Claimed HP for a transaction another wallet sent |
-| `claimed_foreign_level` | Claimed HP for a Candy Cascade or Moto Rush level another wallet finished |
-| `score_mismatch` | Claimed a different score than the transaction recorded |
-| `pop_implausible_score` | A Proof of Patience score that the run's answers, length or fire rate couldn't produce |
+| `hub_start_reused` | A hub run's start reused for another wallet or game |
+| `hub_foreign_start` | Asked for a hub session with a transaction that doesn't start that game for that wallet |
 | `candy_tampered_moves` | Candy Cascade moves that fail the server's replay |
-| `candy_lost_game_submitted` | A lost Candy Cascade game sent as a win |
-| `candy_start_reused` | A level start reused for a different level or wallet |
-| `candy_foreign_start` | Asked for a board with a transaction that doesn't start that level for that wallet |
 | `moto_tampered_inputs` | Moto Rush controls that fail the server's replay |
 | `moto_unfinished_ride_submitted` | A Moto Rush ride that crashed or didn't reach the finish, sent as a finish |
-| `moto_start_reused` | A Moto Rush level start reused for a different level or wallet |
-| `moto_foreign_start` | Asked for a ride session with a transaction that doesn't start that level for that wallet |
 | `moto_locked_bike` | Rode a bike the wallet's stars haven't unlocked |
 | `moto_venom_without_nft` | Rode the #27 Venom without holding a Venom NFT |
+| `pixel_tampered_inputs` | Pixel Fighters inputs that fail the server's replay |
+| `reported_result_rejected` | A reported game's result that its checks refuse, such as a Proof of Patience score the round's answers, length or fire rate couldn't produce (see [Reported games](#reported-games)) |
+
+Entries from before the hub can also have the old per-game types (`claimed_foreign_tx`, `score_mismatch`, `pop_implausible_score`, `claimed_foreign_level`, `candy_start_reused`, `moto_foreign_start` and the like).
 
 **Managing bans.** Run the admin script from the repo root on the server:
 
@@ -477,7 +505,7 @@ node backend/scripts/blocklist.js unban 0xWallet
 node backend/scripts/blocklist.js list
 ```
 
-Banned wallets can still call the game contracts directly, but without the server's signatures they can't save results, and `/api/points/add` won't credit them.
+Banned wallets can still call the hub directly, but without the server's signatures they can't save results, and daily task claims refuse them.
 
 ## Environment variables
 
@@ -487,7 +515,7 @@ Frontend (`client/.env`):
 | --- | --- |
 | `VITE_API_URL` | Backend base URL (defaults to `http://localhost:3000`) |
 | `VITE_VOTING_CONTRACT_ADDRESS` | Voting contract used on the dashboard |
-| `VITE_GAME_HUB_CONTRACT` | HairGamesHubV2. Moto Rush, Candy Cascade and Pixel Fighters start and save their runs on it; without it they run as free play with progress in the browser |
+| `VITE_GAME_HUB_CONTRACT` | HairGamesHubV2. Every game starts and saves its runs on it. Without it, Moto Rush, Candy Cascade and Pixel Fighters run as free play with progress in the browser, and the other games can't save |
 | `VITE_CANDY_CASCADE_CONTRACT` | The retired CandyCascade contract, only to recognise old plays in Recent plays |
 | `VITE_MOTO_RUSH_CONTRACT` | The retired MotoRush contract, only to recognise old plays in Recent plays |
 | `VITE_VENOM_CONTRACT` | Venom NFT contract (`nft/`). Only Venom holders can ride the #27 Venom in Moto Rush; without it, the Venom stays locked for everyone |
@@ -503,8 +531,7 @@ Backend (`.env` in the directory you start the backend from):
 | `FRONTEND_URL` | Redirect target after OAuth |
 | `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI` | Discord account linking |
 | `TWITTER_CLIENT_ID`, `TWITTER_CLIENT_SECRET`, `TWITTER_REDIRECT_URI` | X account linking |
-| `RACE_INITIAL_POINTS`, `RACE_POINTS_DECREMENT_PER_SECOND` | Racing game scoring |
-| `CANDY_CASCADE_CONTRACT` | CandyCascade contract address (sessions, verification and HP crediting) |
+| `RACE_INITIAL_POINTS`, `RACE_POINTS_DECREMENT_PER_SECOND` | Need for Hair scoring: the server works out a race's score from its time (defaults 15,000 and 50) |
 | `CANDY_CASCADE_CORE_DIR` | Optional: where the backend loads the Candy Cascade engine from (default: the game source in `client/`) |
 | `MOTO_RUSH_DIR` | Optional: where the backend loads the Moto Rush physics from to replay rides (default: `client/public/moto-rush`) |
 | `NFT_HOLD_HOURS` | Hours a newly received NFT is held before it counts toward the multiplier (default `24`) |

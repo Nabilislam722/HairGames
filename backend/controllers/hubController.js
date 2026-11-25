@@ -20,6 +20,7 @@ import {
 } from "../services/hub.js";
 import { applyRunSaved, hubActivityOn } from "../services/hubRuns.js";
 import { LEVEL_COUNT as CANDY_LEVEL_COUNT, replayLevel, rulesFingerprint as candyRulesFingerprint } from "../services/candyCascade.js";
+import { MAX_RUN_MS, REPORTED_GAMES } from "../services/reportedGames.js";
 import { LEVEL_COUNT, STEP, bikeCount, bikeInfo, replayRide, rulesFingerprint as motoRulesFingerprint } from "../services/motoRush.js";
 import { CHARACTER_IDS, DIFFICULTIES, drawOpponent, replayMatch, rulesFingerprint as pixelRulesFingerprint } from "../services/pixelFighter.js";
 import { logSuspicious } from "../services/moderation.js";
@@ -55,6 +56,18 @@ function sendError(res, error, fallback) {
 function readWallet(value) {
   if (!value || !ethers.isAddress(value)) throw httpError(400, "A valid wallet address is required.");
   return value.toLowerCase();
+}
+
+// The receipt of a transaction once it's mined, waiting up to `ms`; null if it isn't by then. It asks for
+// the receipt itself: waiting for a confirmation can stall on the provider's cached block number when the
+// transaction landed in the newest block.
+async function minedReceipt(hash, ms) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const receipt = await withTimeout(provider.getTransactionReceipt(hash), "the transaction").catch(() => null);
+    if (receipt || Date.now() >= until) return receipt;
+    await sleep(1500);
+  }
 }
 
 async function findTransaction(hash) {
@@ -113,7 +126,7 @@ async function minedRun(session) {
     if (!run.open) throw httpError(409, "This run was already saved.");
     return;
   }
-  const receipt = await provider.waitForTransaction(session.startTxHash, 1, START_CONFIRM_WAIT_MS).catch(() => null);
+  const receipt = await minedReceipt(session.startTxHash, START_CONFIRM_WAIT_MS);
   if (!receipt) throw httpError(409, "Your start isn't confirmed on chain yet. Try again in a moment.");
   if (receipt.status !== 1) throw httpError(409, "Your start failed on chain, so this run can't be saved.");
   const [started] = hubEvents(receipt, "RunStarted");
@@ -453,6 +466,80 @@ export const getHubCandyProgress = async (req, res) => {
   }
 };
 
+// ---- Games whose results are reported, not replayed (services/reportedGames.js) --------------------
+
+// Slack on a reported play time, past the time since the run's start was mined: the game can start
+// before its start transaction lands in a block.
+const REPORTED_SLACK_MS = 30_000;
+
+function reportedGame(req) {
+  const gameId = req.params.gameId;
+  if (!Object.hasOwn(REPORTED_GAMES, gameId)) throw httpError(404, "Unknown game.");
+  return gameId;
+}
+
+// POST /api/hub/game/:gameId/session { wallet, startTxHash }
+export const startHubGameSession = async (req, res) => {
+  try {
+    const gameId = reportedGame(req);
+    const wallet = readWallet(req.body.wallet);
+    const startTxHash = String(req.body.startTxHash ?? "").toLowerCase();
+    if (!isHash(startTxHash)) throw httpError(400, "A start transaction is required.");
+
+    const existing = await existingSession(req, startTxHash, wallet, gameId);
+    if (existing) return res.json({ sessionId: existing.sessionId });
+
+    const { params, sender } = await checkStart(req, wallet, startTxHash, gameId);
+    const session = await createSession({ startTxHash, wallet, gameId, params: { raw: params }, sender });
+    res.json({ sessionId: session.sessionId });
+  } catch (error) {
+    sendError(res, error, "Could not start the game. Please try again.");
+  }
+};
+
+// POST /api/hub/game/:gameId/verify { wallet, sessionId, result }
+// The game's rules check the reported result and work out its score. The play time it can earn is the
+// reported one, but at most the time since the run's start was mined (plus REPORTED_SLACK_MS).
+export const verifyHubGame = async (req, res) => {
+  try {
+    const gameId = reportedGame(req);
+    const wallet = readWallet(req.body.wallet);
+    const sessionId = String(req.body.sessionId ?? "").toLowerCase();
+    if (!isHash(sessionId)) throw httpError(400, "Unknown game session.");
+
+    const session = await verifiedSession(sessionId, wallet, gameId);
+    await minedRun(session); // its start time bounds the play time
+    if (session.status === "open") {
+      const checked = REPORTED_GAMES[gameId].check(req.body.result ?? {});
+      if (checked.error) {
+        session.status = "rejected";
+        await session.save();
+        logSuspicious(req, wallet, "reported_result_rejected", `A ${gameId} result failed its checks: ${checked.error}`, {
+          sessionId, gameId, result: req.body.result ?? null,
+        });
+        throw httpError(400, `The result did not check out (${checked.error}).`);
+      }
+      const sinceStart = Date.now() - session.startedAt.getTime() + REPORTED_SLACK_MS;
+      const playedSeconds = Math.max(0, Math.min(checked.durationMs, sinceStart, MAX_RUN_MS)) / 1000;
+      session.status = "verified";
+      session.result = {
+        score: checked.score,
+        ...checked.details,
+        details: encodeDetails(gameId, checked.details),
+        playedSeconds,
+        // The save can't come sooner than the play time allows, give or take the slack.
+        minSeconds: Math.max(0, playedSeconds - REPORTED_SLACK_MS / 1000),
+      };
+      session.markModified("result");
+      session.expiresAt = new Date(Date.now() + VERIFIED_SESSION_TTL_MS);
+      await session.save();
+    }
+    res.json({ ...(await signedResult(session)), playedSeconds: session.result.playedSeconds });
+  } catch (error) {
+    sendError(res, error, "Could not verify the game. Please try again.");
+  }
+};
+
 // ---- Every hub game ----------------------------------------------------------------------------------
 
 // POST /api/hub/saved { wallet, txHash }
@@ -463,7 +550,7 @@ export const reportHubSave = async (req, res) => {
     const txHash = String(req.body.txHash ?? "").toLowerCase();
     if (!isHash(txHash)) throw httpError(400, "A transaction hash is required.");
 
-    const receipt = await provider.waitForTransaction(txHash, 1, SAVE_CONFIRM_WAIT_MS).catch(() => null);
+    const receipt = await minedReceipt(txHash, SAVE_CONFIRM_WAIT_MS);
     if (!receipt) throw httpError(409, "Your save isn't confirmed on chain yet. Try again in a moment.");
     if (receipt.status !== 1) throw httpError(400, "That save failed on chain.");
     const saves = hubEvents(receipt, "RunSaved").filter((s) => s.player.toLowerCase() === wallet);
@@ -484,7 +571,8 @@ export const reportHubSave = async (req, res) => {
 };
 
 // GET /api/hub/playtime?wallet=0x…&day=YYYY-MM-DD (today, UTC, by default)
-// Saved runs and verified minutes of play that day, per game.
+// What counts toward daily tasks that day, per game: saved runs started with a game session, and their
+// verified minutes of play.
 export const getHubPlaytime = async (req, res) => {
   try {
     const wallet = readWallet(req.query.wallet);

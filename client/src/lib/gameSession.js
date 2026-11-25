@@ -101,6 +101,20 @@ function loadPlayWith() {
   }
 }
 
+// A player who chose to play with their wallet isn't asked again until the daily tasks reset (UTC).
+const WALLET_PLAY_KEY = "hairgames:wallet-play-day";
+const utcDay = () => new Date().toISOString().slice(0, 10);
+function walletChosenToday() {
+  try {
+    return localStorage.getItem(WALLET_PLAY_KEY) === utcDay();
+  } catch {
+    return false;
+  }
+}
+
+/** The error a game's start fails with when the player closes the play choice (components/arena/PlayGate). */
+export const playCancelled = () => Object.assign(new Error("You didn't start the game."), { name: "PlayCancelled" });
+
 const sessionWallet = (account) => createWalletClient({ account, chain, transport });
 
 // The key's transactions go out one at a time, with nonces counted here: a checkpoint sent while a save
@@ -201,14 +215,14 @@ function useSessionState() {
 
   const account = useMemo(() => (privateKey ? privateKeyToAccount(privateKey) : null), [privateKey]);
 
-  const { data: reads, refetch: refetchRecord } = useReadContracts({
+  const { data: reads, refetch: refetchRecord, isFetched: recordRead } = useReadContracts({
     contracts: [
       { address: SESSION_REGISTRY, abi: REGISTRY_ABI, functionName: "ownerOf", args: [account?.address] },
       { address: SESSION_REGISTRY, abi: REGISTRY_ABI, functionName: "sessions", args: [account?.address] },
     ],
     query: { enabled: enabled && !!account, refetchInterval: 30000 },
   });
-  const { data: balanceData, refetch: refetchBalance } = useBalance({
+  const { data: balanceData, refetch: refetchBalance, isFetched: balanceRead } = useBalance({
     address: account?.address,
     query: { enabled: enabled && !!account, refetchInterval: 15000 },
   });
@@ -310,6 +324,44 @@ function useSessionState() {
   // with enough for a play.
   const usesKey = enabled && playWith === "session" && status === "active" && balance >= PLAY_COST_WEI;
 
+  // Just after a page loads, a key on this device isn't read yet (the key itself while the wallet
+  // reconnects, then its record and balance), so usesKey is still false. A game that starts a play
+  // straight away waits for this (lib/hub.js), or a player with a session would get a wallet popup.
+  const loading =
+    enabled && playWith === "session" && Boolean(address) &&
+    (privateKey !== loadKey(address) || (Boolean(privateKey) && !(recordRead && balanceRead)));
+
+  // The play choice (components/arena/PlayGate.jsx). Daily tasks count only games started with a session,
+  // so a game about to start without one asks first: start a session (or renew it, add funds, switch back
+  // to the key), or play with the wallet. askToPlay resolves with "session" once the key can send, or
+  // "wallet"; it rejects with playCancelled() if the player closes the choice. A player who chose the
+  // wallet today isn't asked again, unless `force` (they asked for the choice themselves).
+  const gate = useRef(null); // { resolve, reject } while the choice is open
+  const [gateOpen, setGateOpen] = useState(false);
+  const askToPlay = useCallback((force = false) => {
+    if (!force && walletChosenToday()) return Promise.resolve("wallet");
+    gate.current?.reject(playCancelled()); // only one choice at a time
+    return new Promise((resolve, reject) => {
+      gate.current = { resolve, reject };
+      setGateOpen(true);
+    });
+  }, []);
+  const closeGate = useCallback((choice) => {
+    const open = gate.current;
+    gate.current = null;
+    setGateOpen(false);
+    if (!open) return;
+    if (choice === "wallet") {
+      try {
+        localStorage.setItem(WALLET_PLAY_KEY, utcDay());
+      } catch {
+        // the choice just isn't remembered
+      }
+    }
+    if (choice) open.resolve(choice);
+    else open.reject(playCancelled());
+  }, []);
+
   // Sends a contract call with the session key (no popup). `request` is a viem writeContract request.
   const keyWrite = useCallback(
     (request) => keySender(account)((wallet, nonce) => wallet.writeContract({ ...request, nonce })),
@@ -331,6 +383,10 @@ function useSessionState() {
     playWith,
     setPlayWith,
     usesKey,
+    loading,
+    gateOpen,
+    askToPlay,
+    closeGate,
     keyWrite,
     refresh: () => refreshRef.current(),
   };

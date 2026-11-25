@@ -1,236 +1,111 @@
 import { useState, useEffect, useRef } from "react";
 import { Link } from "wouter";
-import { ArrowLeft, Trophy, ShieldAlert, CheckCircle2, Loader2, Flag } from "lucide-react";
+import { ArrowLeft, ShieldAlert, CheckCircle2, Loader2, Flag } from "lucide-react";
+import { useAccount } from "wagmi";
+import { ConnectButton } from "@rainbow-me/rainbowkit";
 import RacingGame from "./components/RacingGame";
 import { Button } from "@/components/ui/button";
-import { hpForScore } from "@/lib/hp";
-import { ethers } from "ethers";
+import { HUB_ADDRESS, useHubRun } from "@/lib/hub";
+import { PlayWithBadge, hubStepLabel } from "@/components/arena/HubPlay";
 
-const GAME_COST_ETH = "0.000017";
-const CONTRACT_ADDRESS = "0x3E0784ffE4e036bCc1859CA124dF327e8B866E29";
+// Need for Hair on HairGames Hub V2 (lib/hub.js): every race starts a run on the hub, and its time is
+// checked by the server and saved (services/reportedGames.js). Points count down while racing.
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:3000";
-
-
 const DEFAULT_POINTS_CONFIG = { initialPoints: 15000, decrementPerSecond: 60 };
-
-
-const RACING_GAME_ABI = [
-  "function startGame() external",
-  "function submitRaceResult(uint256 timeTakenMs, uint256 nonce, bytes calldata signature) external payable"
-];
+const SESSION_PATH = "/api/hub/game/racing_game/session";
+const VERIFY_PATH = "/api/hub/game/racing_game/verify";
 
 export default function RacingGamePage() {
+  const { isConnected } = useAccount();
+  const hub = useHubRun("racing_game");
   const [points, setPoints] = useState(DEFAULT_POINTS_CONFIG.initialPoints);
   const [gameKey, setGameKey] = useState(0);
-  const [gameStatus, setGameStatus] = useState("idle");
-  const [txHash, setTxHash] = useState(null);
+  const [gameStatus, setGameStatus] = useState("idle"); // idle | starting | playing | submitting | completed | error
   const [errorMessage, setErrorMessage] = useState(null);
-  const [loadingMessage, setLoadingMessage] = useState("");
+  const [failedStep, setFailedStep] = useState(null); // "start" or "save", for Retry
+  const [saved, setSaved] = useState(null); // the verified result: { score, timeMs }
 
   const timerRef = useRef(null);
   const startTimeRef = useRef(0);
-  const finalTimeRef = useRef(null);
   const pointsConfigRef = useRef(DEFAULT_POINTS_CONFIG);
-  // Holds everything needed to retry JUST the DB sync after a successful
-  // on-chain race, without ever touching submitRaceResult again.
-  const lastSubmissionRef = useRef(null);
 
-  // Pull the point economy
+  // The points countdown
   useEffect(() => {
     fetch(`${API_BASE}/api/race/config`)
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error("Bad config response"))))
       .then((cfg) => {
-        pointsConfigRef.current = {
-          initialPoints: cfg.initialPoints,
-          decrementPerSecond: cfg.decrementPerSecond,
-        };
+        pointsConfigRef.current = { initialPoints: cfg.initialPoints, decrementPerSecond: cfg.decrementPerSecond };
       })
-      .catch((err) => {
-        console.warn("Points config fetch failed, using defaults:", err);
-      });
+      .catch((err) => console.warn("Points config fetch failed, using defaults:", err));
   }, []);
 
-  // Points Countdown Mechanism 
   useEffect(() => {
     if (timerRef.current) clearInterval(timerRef.current);
-
     if (gameStatus === "playing") {
       startTimeRef.current = Date.now();
-      finalTimeRef.current = null;
       setPoints(pointsConfigRef.current.initialPoints);
-
       timerRef.current = setInterval(() => {
-        setPoints((prev) => {
-          if (prev <= 0) {
-            if (timerRef.current) clearInterval(timerRef.current);
-            return 0;
-          }
-          return prev - pointsConfigRef.current.decrementPerSecond;
-        });
+        setPoints((prev) => Math.max(0, prev - pointsConfigRef.current.decrementPerSecond));
       }, 1000);
     }
-
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [gameStatus]);
 
-  // Handle Game Entry (First TX - No ETH Sent Here anymore) 
   const handleGameStart = async () => {
     setErrorMessage(null);
-    setTxHash(null);
-    setLoadingMessage("Opening session on-chain...");
+    setSaved(null);
     setGameStatus("starting");
-
     try {
-      if (!window.ethereum) throw new Error("No crypto wallet found. Please install Rabby or MetaMask.");
-
-      const provider = new ethers.BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      const gameContract = new ethers.Contract(CONTRACT_ADDRESS, RACING_GAME_ABI, signer);
-
-      const tx = await gameContract.startGame();
-
-      setLoadingMessage("Waiting for block confirmation...");
-      await tx.wait();
-
+      await hub.start({ params: 0, sessionPath: SESSION_PATH });
+      hub.dismissStart();
       setGameKey((prev) => prev + 1);
       setGameStatus("playing");
-    } catch (err) {
-      console.error("Start Game Tx Failed:", err);
-
-      if (err.message?.includes("Race already in progress")) {
-        setErrorMessage("You have an unresolved race on-chain. Play through or clear it.");
-      } else {
-        setErrorMessage(err.reason || err.message || "Transaction simulation failed.");
-      }
+    } catch {
+      // hub.starting holds the reason
+      setFailedStep("start");
       setGameStatus("error");
-    }
-  };
-
-  // Posts an already-confirmed race to the backend. Pulled out on its own so
-  // it can be re-run from the "syncFailed" screen WITHOUT calling
-  // submitRaceResult again — by that point activeRaces[...].isActive is
-  // already false on-chain, so a second submission would just revert with
-  // "No active race".
-  const syncRaceToBackend = async ({ wallet, totalTimeMs, txHash }) => {
-    const computedScore = Math.max(
-      0,
-      pointsConfigRef.current.initialPoints - (Math.floor(totalTimeMs / 1000) * pointsConfigRef.current.decrementPerSecond)
-    );
-
-    const dbSyncRes = await fetch(`${API_BASE}/api/points/add`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        wallet,
-        txHash,
-        score: computedScore,
-        gameId: "racing_game"
-      })
-    });
-
-    if (!dbSyncRes.ok) {
-      const errorData = await dbSyncRes.json().catch(() => ({}));
-      throw new Error(errorData.error || "Failed to sync points to database");
     }
   };
 
   const handleGameFinish = async () => {
     if (timerRef.current) clearInterval(timerRef.current);
-    setLoadingMessage("Generating cryptographic proof signature...");
     setGameStatus("submitting");
-
-    if (!finalTimeRef.current) {
-      finalTimeRef.current = Date.now() - startTimeRef.current;
-    }
-    const totalTimeMs = finalTimeRef.current;
-
-    let userAddress;
-    let confirmedTxHash;
-
+    const timeTakenMs = Date.now() - startTimeRef.current;
     try {
-      const provider = new ethers.BrowserProvider(window.ethereum);
-      const signer = await provider.getSigner();
-      userAddress = await signer.getAddress();
-
-      const response = await fetch(`${API_BASE}/api/race/signature`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          player: userAddress,
-          timeTakenMs: totalTimeMs
-        })
-      });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.message || "Failed to secure validation signature.");
-      }
-
-      const { nonce, signature } = await response.json();
-      const gameContract = new ethers.Contract(CONTRACT_ADDRESS, RACING_GAME_ABI, signer);
-
-      setLoadingMessage("Submitting performance result & entry fee...");
-
-      const tx = await gameContract.submitRaceResult(
-        totalTimeMs,
-        nonce,
-        signature,
-        { value: ethers.parseEther(GAME_COST_ETH) }
-      );
-
-      confirmedTxHash = tx.hash;
-      setTxHash(tx.hash);
-      await tx.wait(); // On-chain result is now final and irreversible.
-    } catch (err) {
-      // Everything up to here happens BEFORE the chain accepts the race, so
-      // a plain retry (re-running this function from scratch) is safe.
-      console.error("On-chain submission failed:", err);
-      setErrorMessage(err.reason || err.message || "Result synchronization failed.");
-      setGameStatus("error");
-      return;
-    }
-
-    // The race is settled on-chain no matter what happens next — keep what's
-    // needed to retry just the DB write without resubmitting to the chain.
-    lastSubmissionRef.current = { wallet: userAddress, totalTimeMs, txHash: confirmedTxHash };
-
-    try {
-      setLoadingMessage("Awarding points to profile...");
-      await syncRaceToBackend(lastSubmissionRef.current);
+      const result = await hub.save({ verifyPath: VERIFY_PATH, body: { result: { timeTakenMs } } });
+      setSaved({ score: Number(result.score), timeMs: timeTakenMs });
+      hub.dismissSave();
       setGameStatus("completed");
-    } catch (err) {
-      // Chain succeeded, only the DB write failed. Route to a dedicated
-      // screen instead of "error" — handleGameFinish would call
-      // submitRaceResult again here and revert with "No active race".
-      console.error("DB sync failed after successful on-chain race:", err);
-      setErrorMessage(err.message || "Your race was confirmed on-chain, but saving it to your profile failed.");
-      setGameStatus("syncFailed");
+    } catch {
+      setFailedStep("save");
+      setGameStatus("error");
     }
   };
 
-  // Retries ONLY the database write for a race that already succeeded
-  // on-chain. Never touches the contract.
-  const handleRetrySync = async () => {
-    if (!lastSubmissionRef.current) {
-      setErrorMessage("Nothing to retry — please start a new race.");
-      setGameStatus("error");
-      return;
-    }
-
-    setLoadingMessage("Retrying profile sync...");
+  const retry = async () => {
+    if (failedStep === "start") return handleGameStart();
     setGameStatus("submitting");
-
     try {
-      await syncRaceToBackend(lastSubmissionRef.current);
+      const result = await hub.retrySave();
+      if (result) setSaved({ score: Number(result.score), timeMs: null });
+      hub.dismissSave();
       setGameStatus("completed");
-    } catch (err) {
-      console.error("Retry sync failed:", err);
-      setErrorMessage(err.message || "Sync failed again. Your race is still safely recorded on-chain.");
-      setGameStatus("syncFailed");
+    } catch {
+      setGameStatus("error");
     }
   };
+
+  const cancel = () => {
+    hub.dismissStart();
+    hub.dismissSave();
+    setGameStatus("idle");
+  };
+
+  const busyLabel = gameStatus === "starting" ? hubStepLabel("start", hub.starting) : hubStepLabel("save", hub.saving);
+  const shownError = errorMessage ?? hub.starting?.error ?? hub.saving?.error;
+  const onChain = !!HUB_ADDRESS;
 
   return (
     <div className="flex flex-col h-screen bg-black text-white overflow-hidden relative selection:bg-orange-500/30">
@@ -243,24 +118,20 @@ export default function RacingGamePage() {
           </Button>
         </Link>
         <div className="flex items-center gap-4">
-          <span className="text-sm text-muted-foreground font-mono">
-            Entry Fee: <span className="text-white font-semibold">{GAME_COST_ETH} ETH</span>
-          </span>
-          <span className="text-xs px-2 py-1 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono tracking-wider animate-pulse">
-            LIVE
-          </span>
+          {isConnected && <PlayWithBadge />}
+          <span className="hidden sm:inline text-sm font-semibold text-white">Need for Hair</span>
         </div>
       </div>
 
       {/* Main Container */}
       <div className="flex-1 flex items-center justify-center p-2 sm:p-4 min-h-0 relative">
 
-        {/* Dynamic HUD Corner Counter */}
+        {/* Points while racing */}
         {gameStatus === "playing" && (
           <div className="absolute top-6 right-6 z-20 flex flex-col items-end gap-1 pointer-events-none animate-in fade-in slide-in-from-top-4 duration-300">
-            <div className="text-xs font-mono uppercase tracking-widest text-zinc-400">Current Score</div>
+            <div className="text-xs font-mono uppercase tracking-widest text-zinc-400">Points</div>
             <div className="text-4xl sm:text-5xl font-black font-mono tracking-tighter text-orange-500 drop-shadow-[0_0_15px_rgba(249,115,22,0.4)] transition-all tabular-nums">
-              {hpForScore("racing_game", points).toLocaleString()}
+              {points.toLocaleString()}
             </div>
           </div>
         )}
@@ -270,34 +141,33 @@ export default function RacingGamePage() {
 
           <RacingGame key={gameKey} onStart={handleGameStart} onFinish={handleGameFinish} status={gameStatus} />
 
-          {/* Native HTML Overlay Shield for Wallet Gestures */}
           {gameStatus === "idle" && (
             <div className="absolute inset-0 bg-black/80 backdrop-blur-md flex flex-col items-center justify-center gap-6 z-40">
               <div className="flex flex-col items-center">
                 <Flag className="h-16 w-16 text-orange-500 mb-4" />
                 <h2 className="text-3xl font-black tracking-tight uppercase">Ready to Race?</h2>
-                <p className="text-zinc-400 font-mono mt-2">Initialize game track session via your wallet.</p>
+                <p className="text-zinc-400 font-mono mt-2 text-center px-4">Every race is saved on chain and counts toward your daily tasks.</p>
               </div>
-
-              <Button
-                onClick={handleGameStart}
-                className="bg-orange-500 hover:bg-orange-600 text-white font-bold text-lg px-10 py-6 h-auto shadow-[0_0_30px_rgba(249,115,22,0.3)] transition-all uppercase tracking-widest"
-              >
-                Start Match
-              </Button>
+              {onChain && !isConnected ? (
+                <ConnectButton showBalance={false} />
+              ) : (
+                <Button
+                  onClick={handleGameStart}
+                  className="bg-orange-500 hover:bg-orange-600 text-white font-bold text-lg px-10 py-6 h-auto shadow-[0_0_30px_rgba(249,115,22,0.3)] transition-all uppercase tracking-widest"
+                >
+                  Start Match
+                </Button>
+              )}
             </div>
           )}
 
-          {/* Web3 Transaction Blockers */}
           {(gameStatus === "starting" || gameStatus === "submitting") && (
             <div className="absolute inset-0 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center gap-4 z-40 animate-in fade-in duration-200">
               <Loader2 className="h-10 w-10 text-orange-500 animate-spin" />
               <div className="text-xl font-bold tracking-tight">
-                {gameStatus === "starting" ? "Configuring Session..." : "Submitting Race metrics..."}
+                {gameStatus === "starting" ? "Starting the race..." : "Saving your race..."}
               </div>
-              <p className="text-sm text-zinc-400 max-w-xs text-center font-mono">
-                {loadingMessage}
-              </p>
+              <p className="text-sm text-zinc-400 max-w-xs text-center font-mono">{busyLabel}</p>
             </div>
           )}
 
@@ -306,20 +176,16 @@ export default function RacingGamePage() {
               <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-full text-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.2)]">
                 <CheckCircle2 className="h-12 w-12" />
               </div>
-              <h2 className="text-2xl font-black tracking-tight uppercase">Race Synchronized!</h2>
-              <p className="text-zinc-400 font-mono text-sm max-w-sm text-center">
-                Your performance score and points are securely verified and saved on-chain.
-              </p>
-              {txHash && (
-                <a
-                  href={`https://explorer.hemi.xyz/tx/${txHash}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-xs font-mono text-orange-400 hover:underline mt-2 bg-orange-500/5 px-3 py-1.5 rounded border border-orange-500/10"
-                >
-                  Tx: {txHash.slice(0, 10)}...{txHash.slice(-8)}
-                </a>
+              <h2 className="text-2xl font-black tracking-tight uppercase">Race saved!</h2>
+              {saved && (
+                <p className="text-3xl font-black font-mono text-orange-400 tabular-nums">
+                  {saved.score.toLocaleString()} points
+                  {saved.timeMs != null && <span className="block text-sm text-zinc-400 font-mono text-center">{(saved.timeMs / 1000).toFixed(2)} s</span>}
+                </p>
               )}
+              <p className="text-zinc-400 font-mono text-sm max-w-sm text-center">
+                Your time is checked and saved on chain. It counts toward your daily tasks.
+              </p>
               <Button onClick={() => setGameStatus("idle")} className="mt-4 bg-white text-black hover:bg-zinc-200 font-semibold px-6">
                 Race Again
               </Button>
@@ -331,50 +197,18 @@ export default function RacingGamePage() {
               <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-full text-red-400">
                 <ShieldAlert className="h-12 w-12" />
               </div>
-              <h2 className="text-xl font-bold tracking-tight text-red-400">Transaction Failed</h2>
+              <h2 className="text-xl font-bold tracking-tight text-red-400">
+                {failedStep === "start" ? "Couldn't start the race" : "Couldn't save the race"}
+              </h2>
               <p className="text-sm text-zinc-400 max-w-md text-center font-mono bg-zinc-900/50 p-3 rounded border border-white/10">
-                {errorMessage}
+                {shownError ?? "Something went wrong."}
               </p>
               <div className="flex gap-3 mt-2">
-                <Button variant="outline" onClick={() => setGameStatus("idle")} className="border-white/10 hover:bg-white/5 text-white">
-                  Cancel
+                <Button variant="outline" onClick={cancel} className="border-white/10 hover:bg-white/5 text-white">
+                  {failedStep === "start" ? "Cancel" : "Skip"}
                 </Button>
-                <Button
-                  onClick={gameStatus === "starting" ? handleGameStart : handleGameFinish}
-                  className="bg-orange-500 text-white hover:bg-orange-600 font-medium"
-                >
-                  Retry Transaction
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {gameStatus === "syncFailed" && (
-            <div className="absolute inset-0 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center gap-4 z-40 px-6">
-              <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-full text-amber-400">
-                <ShieldAlert className="h-12 w-12" />
-              </div>
-              <h2 className="text-xl font-bold tracking-tight text-amber-400">Race Confirmed, Profile Sync Failed</h2>
-              <p className="text-sm text-zinc-400 max-w-md text-center font-mono bg-zinc-900/50 p-3 rounded border border-white/10">
-                Your entry fee and time are already final on-chain. Only saving the result to your profile/leaderboard failed.
-                {errorMessage ? ` (${errorMessage})` : ""}
-              </p>
-              {txHash && (
-                <a
-                  href={`https://explorer.hemi.xyz/tx/${txHash}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-xs font-mono text-orange-400 hover:underline bg-orange-500/5 px-3 py-1.5 rounded border border-orange-500/10"
-                >
-                  Tx: {txHash.slice(0, 10)}...{txHash.slice(-8)}
-                </a>
-              )}
-              <div className="flex gap-3 mt-2">
-                <Button variant="outline" onClick={() => setGameStatus("completed")} className="border-white/10 hover:bg-white/5 text-white">
-                  Continue Without Syncing
-                </Button>
-                <Button onClick={handleRetrySync} className="bg-orange-500 text-white hover:bg-orange-600 font-medium">
-                  Retry Profile Sync
+                <Button onClick={retry} className="bg-orange-500 text-white hover:bg-orange-600 font-medium">
+                  Retry
                 </Button>
               </div>
             </div>

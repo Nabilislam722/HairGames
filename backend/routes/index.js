@@ -1,17 +1,9 @@
 import express from "express";
 import profileRouter from "./profile.js";
 
-import {
-    getRaceConfig,
-    generateRaceSignature,
-    generateFishingSignature,
-    generateFruitNinjaSignature,
-    generateProofOfPatienceSignature 
-} from "../controllers/gameController.js";
+import { getRaceConfig } from "../controllers/gameController.js";
 
 import {
-    verifyPoints,
-    addPoints,
     getPoints,
     getPointsHistory,
     claimTask,
@@ -36,6 +28,8 @@ import {
     reportHubSave,
     getHubPlaytime,
     getHubRuns,
+    startHubGameSession,
+    verifyHubGame,
 } from "../controllers/hubController.js";
 
 import { getBanStatus, rejectBanned } from "../services/moderation.js";
@@ -67,20 +61,19 @@ router.use("/profile", profileRouter);
 // goes through rejectBanned.
 router.get("/ban/:wallet", getBanStatus);
 
-// Game Signatures & Configs
+// Need for Hair's points countdown, shown while racing.
 router.get("/race/config", getRaceConfig);
-router.post("/race/signature", rejectBanned, generateRaceSignature);
-router.post("/fishing/signature", rejectBanned, generateFishingSignature);
-router.post("/fruitninja/signature", rejectBanned, generateFruitNinjaSignature);
-router.post("/proof-of-patience/signature", rejectBanned, generateProofOfPatienceSignature);
 
-// Candy Cascade, Moto Rush and Pixel Fighters moved to the hub (below). Their old per-game contracts paid
-// HP per play; these routes no longer sign for them, so a page still open from before is told to reload.
+// Every game moved to the hub (below). The old per-game contracts paid HP per play; these routes no longer
+// sign for them, so a page still open from before is told to reload.
 const movedToHub = (req, res) =>
     res.status(410).json({ error: "This game now saves through game sessions. Reload the page to keep playing." });
 for (const game of ["candy-cascade", "moto-rush", "pixel-fighter"]) {
     router.post(`/${game}/session`, movedToHub);
     router.post(`/${game}/verify`, movedToHub);
+}
+for (const path of ["/race/signature", "/fishing/signature", "/fruitninja/signature", "/proof-of-patience/signature", "/points/verify", "/points/add"]) {
+    router.post(path, movedToHub);
 }
 
 // Games on HairGames Hub V2 (session keys, checkpoints, HP from daily tasks)
@@ -97,10 +90,12 @@ router.get("/hub/candy-cascade/progress", getHubCandyProgress);
 router.post("/hub/saved", rejectBanned, reportHubSave);
 router.get("/hub/playtime", getHubPlaytime);
 router.get("/hub/runs", getHubRuns);
+// Games whose results are reported, not replayed (gameId: proof_of_patience, fruit_ninja, default_legacy,
+// space_huggers, racing_game, fishing_party).
+router.post("/hub/game/:gameId/session", rejectBanned, startHubGameSession);
+router.post("/hub/game/:gameId/verify", rejectBanned, verifyHubGame);
 
 // Points Management
-router.post("/points/verify", rejectBanned, verifyPoints);
-router.post("/points/add", rejectBanned, addPoints);
 router.get("/points/get", getPoints);
 router.get("/points/history", getPointsHistory);
 router.post("/points/claim", rejectBanned, claimTask);

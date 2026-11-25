@@ -93,6 +93,13 @@ const DETAILS = {
   pixel_fighter: { types: ["uint8", "bool", "uint32"], keys: ["difficulty", "won", "durationMs"] },
   // stars 0 is a lost level; movesLeft is what the win left, moves the actions played.
   candy_cascade: { types: ["uint16", "uint8", "uint8", "uint16"], keys: ["level", "stars", "movesLeft", "moves"] },
+  // Games whose results are reported, not replayed (services/reportedGames.js).
+  proof_of_patience: { types: ["uint32", "uint32", "uint32", "uint32"], keys: ["survivalSeconds", "answered", "shots", "hits"] },
+  fruit_ninja: { types: ["uint32", "uint32", "uint32"], keys: ["levelReached", "fruitsSliced", "durationMs"] },
+  default_legacy: { types: ["uint16", "uint32"], keys: ["level", "durationMs"] },
+  space_huggers: { types: ["uint16", "uint32", "uint8", "uint32"], keys: ["level", "kills", "livesRemaining", "durationMs"] },
+  racing_game: { types: ["uint32"], keys: ["timeMs"] },
+  fishing_party: { types: ["uint32", "uint32"], keys: ["totalFish", "durationMs"] },
 };
 const coder = ethers.AbiCoder.defaultAbiCoder();
 

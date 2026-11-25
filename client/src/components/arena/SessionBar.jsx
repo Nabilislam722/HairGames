@@ -18,6 +18,7 @@ export function SessionBar() {
   const active = status === "active";
   const expired = status === "expired";
   const low = active && session.playsLeft < LOW_PLAYS;
+  const onWallet = active && session.playWith === "wallet"; // set to play with the wallet: no task progress
   const leftover = balance > 0n;
   const disabled = Boolean(busy);
   const spin = (name) => busy === name && <Loader2 size={12} className="spin" />;
@@ -27,15 +28,17 @@ export function SessionBar() {
     ? (low ? <span className="pill" style={{ color: "var(--hg-amber)" }}>Low funds</span> : <span className="pill-lime">Active</span>)
     : expired ? <span className="pill" style={{ color: "var(--hg-red)" }}>Ended</span> : <span className="pill-lime">New</span>;
   const text = active
-    ? (low
-      ? "Running low. Add funds so a game doesn't stop halfway."
-      : "Your games send their transactions with your session key, so there's nothing to confirm.")
+    ? (onWallet
+      ? "You're playing with your wallet: your games are saved, but don't count toward daily tasks."
+      : low
+        ? "Running low. Add funds so a game doesn't stop halfway."
+        : "Your games send their transactions with your session key, so there's nothing to confirm.")
     : expired
-      ? `Renew to keep playing without popups.${leftover ? ` ${formatSessionEth(balance)} ETH is still on your session key.` : ""}`
-      : "Start a session: confirm once in your wallet, then every game plays without popups. End it anytime and the leftover ETH comes back.";
+      ? `Daily tasks count only games played with a session: renew to keep playing without popups.${leftover ? ` ${formatSessionEth(balance)} ETH is still on your session key.` : ""}`
+      : "Daily tasks count only games played with a game session. Confirm once in your wallet, then every game plays without popups. End it anytime and the leftover ETH comes back.";
 
   return (
-    <section className={`sb${low ? " low" : ""}${expired ? " expired" : ""}`}>
+    <section id="game-session" className={`sb${low ? " low" : ""}${expired ? " expired" : ""}`}>
       <div className="sb-intro">
         <span className="sb-icon"><Zap size={22} fill="currentColor" strokeWidth={0} /></span>
         <div>
@@ -82,6 +85,11 @@ export function SessionBar() {
         {(active || leftover) && (
           <button type="button" className="btn btn-ghost" disabled={disabled} onClick={session.end}>
             {spin("end") || <Power size={12} />} {active ? "End" : "Withdraw"}
+          </button>
+        )}
+        {active && (
+          <button type="button" className="sb-switch" disabled={disabled} onClick={() => session.setPlayWith(onWallet ? "session" : "wallet")}>
+            {onWallet ? "Use my session key" : "Play with my wallet instead"}
           </button>
         )}
       </div>

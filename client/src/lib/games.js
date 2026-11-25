@@ -1,4 +1,3 @@
-import { GAME_COST_ETH } from "@/lib/web3";
 import FishingLogo from "/game_assets/fishing.png";
 import FruitLogo from "/game_assets/fruitlogo.png";
 import FruitBanner from "/game_assets/FruitBanner.png";
@@ -9,15 +8,20 @@ import voidStriker_LOGO from "/game_assets/voidStrikerLogo.png";
 import needBanner from "/game_assets/needBanner.png";
 import popthumbnail from "/game_assets/popthumbnail.png";
 
-// Every HairGames game. `id` is the route (/game/<id>), `short` the name in the navbar, and
-// `contract` the game contract on Hemi, used to find a player's plays in their transactions.
+// Every HairGames game. `id` is the route (/game/<id>), `short` the name in the navbar, `hubId` the
+// backend's id for the game on HairGames Hub V2 (when it differs from `id`), and `contract` its old game
+// contract on Hemi, used to find a player's earlier plays in their transactions.
+// What a play costs on HairGames Hub V2: starting is free, and each save pays the hub's fee (set when it was
+// deployed, the same for every game). A session key also pays a little gas per transaction.
+export const HUB_SAVE_FEE_ETH = "0.000004";
+
 export const GAMES = [
   {
     id: "pixel_fighter",
     title: "Pixel Fighters",
     short: "Pixel Fighters",
     description: "Pick a fighter and take on the CPU. Best of three, every match replayed and saved on chain.",
-    entryFee: 0.000006,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: "/game_assets/pixelFighterBanner.jpg",
     logo: "/game_assets/pixelFighterLogo.jpg",
     category: "Fighting",
@@ -31,7 +35,7 @@ export const GAMES = [
     title: "Moto Rush",
     short: "Moto Rush",
     description: "Gas, lean and flip through 500 tracks across five worlds of loops, stairs and table jumps.",
-    entryFee: 0.000008,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: "/game_assets/motoRushBanner.jpg",
     logo: "/game_assets/motoRushLogo.jpg",
     category: "Racing",
@@ -45,7 +49,7 @@ export const GAMES = [
     title: "Candy Cascade",
     short: "Candy Cascade",
     description: "Swap. Match. Watch it all come tumbling down. 500 levels of match-3, with your progress saved on chain.",
-    entryFee: 0.000008,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: "/game_assets/candyCascadeBanner.png",
     logo: "/game_assets/candyCascadeLogo.png",
     category: "Puzzle",
@@ -59,7 +63,7 @@ export const GAMES = [
     title: "Proof of Patience",
     short: "Patience",
     description: "A meme game about Midweek Max's Hemi team's long-awaited answers to questions",
-    entryFee: 0.000008,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: popthumbnail,
     logo: FruitLogo,
     category: "Shooting",
@@ -70,10 +74,11 @@ export const GAMES = [
   },
   {
     id: "max_fruitninja",
+    hubId: "fruit_ninja",
     title: "Max Fruit Slicer 200",
     short: "Fruit Slicer",
     description: "Slash some Fruits... But You have to be careful like a ninja",
-    entryFee: GAME_COST_ETH,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: FruitBanner,
     logo: FruitLogo,
     category: "Slicer",
@@ -84,10 +89,11 @@ export const GAMES = [
   },
   {
     id: "space_shooter",
+    hubId: "default_legacy",
     title: "Void Striker",
     short: "Void Striker",
     description: "Classic 8-bit block mechanics meets high-speed cyber logic.",
-    entryFee: GAME_COST_ETH,
+    entryFee: HUB_SAVE_FEE_ETH,
     logo: voidStriker_LOGO,
     image: "https://pub-6fd72b146dbb4330a7ad961c7c584367.r2.dev/site_assets/image0.png",
     category: "Shooter",
@@ -101,7 +107,7 @@ export const GAMES = [
     title: "Space Huggers",
     short: "Space Huggers",
     description: "Complete the Mission",
-    entryFee: "0.00001",
+    entryFee: HUB_SAVE_FEE_ETH,
     image: SH_banner,
     logo: SH_logo,
     category: "Adventure",
@@ -112,10 +118,11 @@ export const GAMES = [
   },
   {
     id: "race_car",
+    hubId: "racing_game",
     title: "NEED FOR HAIR",
     short: "Need for Hair",
     description: "THREE!!  TWO!!  ONE!!  GO!!!    |  Be careful, don't lose your HP... Slow down!!!",
-    entryFee: GAME_COST_ETH,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: needBanner,
     logo: NFH_LOGO,
     category: "Racing",
@@ -126,10 +133,11 @@ export const GAMES = [
   },
   {
     id: "fishing_game",
+    hubId: "fishing_party",
     title: "Max Prø Fishing 2026",
     short: "Fishing",
     description: "Catch fishes and sell them.",
-    entryFee: GAME_COST_ETH,
+    entryFee: HUB_SAVE_FEE_ETH,
     image: "/game_assets/fishingbanner.png",
     logo: FishingLogo,
     category: "Fishing",

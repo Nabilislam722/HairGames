@@ -127,7 +127,7 @@ export function usePlayerActivity(address, games) {
     () => new Map(games.filter(g => g.contract).map(g => [g.contract.toLowerCase(), g])),
     [games],
   );
-  const gamesById = useMemo(() => new Map(games.map(g => [g.id, g])), [games]);
+  const gamesById = useMemo(() => new Map(games.map(g => [g.hubId ?? g.id, g])), [games]);
   const keyAddress = address ? sessionKeyAddress(address) : null;
 
   const query = useQuery({

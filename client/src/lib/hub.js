@@ -19,11 +19,16 @@ import { useHemiNetwork } from "@/lib/useHemiNetwork";
 
 export const HUB_ADDRESS = import.meta.env.VITE_GAME_HUB_CONTRACT;
 // The hub's game numbers, fixed when it was deployed (HUB.GAMES in backend/config/constants.js).
-export const HUB_GAMES = { moto_rush: 1, candy_cascade: 2, pixel_fighter: 3 };
+export const HUB_GAMES = {
+  moto_rush: 1, candy_cascade: 2, pixel_fighter: 3, proof_of_patience: 4, fruit_ninja: 5, default_legacy: 6,
+  space_huggers: 7, racing_game: 8, fishing_party: 9,
+};
 export const CHECKPOINT_EVERY_MS = 10_000;
 const CHECKPOINT_GAS = 50_000n; // a checkpoint uses about 24,000
 // What the key must hold to send a save itself; below it the wallet sends the save.
 const SAVE_RESERVE_WEI = parseEther("0.000003");
+// How long a start waits for the session's key to be read after a page load (then the wallet sends).
+const SESSION_READ_WAIT_MS = 8_000;
 
 const HUB_ABI = parseAbi([
   "function games(uint16 game) view returns (bool listed, bool paused, uint96 startFee, uint96 submitFee)",
@@ -57,13 +62,14 @@ export const stateDigest = (state) => keccak256(stringToHex(JSON.stringify(state
 
 function isDecline(error) {
   for (let e = error; e; e = e.cause) {
-    if (e.name === "UserRejectedRequestError" || e.code === 4001) return true;
+    if (e.name === "UserRejectedRequestError" || e.code === 4001 || e.name === "PlayCancelled") return true;
   }
   return /user (rejected|denied)/i.test(`${error?.shortMessage ?? ""} ${error?.message ?? ""}`);
 }
 
 export function friendlyHubError(error) {
   const text = `${error?.shortMessage ?? ""} ${error?.message ?? ""} ${error?.cause?.data?.errorName ?? ""}`;
+  if (error?.name === "PlayCancelled") return error.message;
   if (isDecline(error)) return "You declined the transaction in your wallet.";
   if (/insufficient funds|exceeds the balance/i.test(text)) return "Not enough ETH to send this. Add funds to your session, or play with your wallet.";
   if (/TooEarly/.test(text)) return "The chain's clock isn't there yet. Try again in a few seconds.";
@@ -176,6 +182,19 @@ export function useHubRun(gameId) {
         run.current.finished = true;
         stopCheckpoints(run.current);
         run.current = null;
+      }
+      // A page that starts as it loads (Space Huggers, Void Striker) can get here before the session's
+      // key is read: wait for it (a few seconds at most), so the key sends and not the wallet.
+      for (const until = Date.now() + SESSION_READ_WAIT_MS; sessionRef.current.loading && Date.now() < until; ) {
+        await sleep(150);
+      }
+      // Daily tasks count only games started with a session: without a working one, the player chooses
+      // first (start a session, or play with the wallet). Closing the choice cancels the start.
+      if (sessionRef.current.enabled && !sessionRef.current.usesKey) {
+        const choice = await sessionRef.current.askToPlay();
+        for (const until = Date.now() + SESSION_READ_WAIT_MS; choice === "session" && !sessionRef.current.usesKey && Date.now() < until; ) {
+          await sleep(100); // until this page has rendered with the new session
+        }
       }
       const mode = sessionRef.current.usesKey ? "session" : "wallet";
       let step = mode === "session" ? "send" : "wallet";
