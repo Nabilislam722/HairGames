@@ -143,7 +143,9 @@ export function activeByDay({ startedAt, savedAt, checkpoints = [], playedSecond
 
   let budget = (Math.max(0, playedSeconds) + PLAYTIME.SLACK_S) * 1000;
   const byDay = {};
-  for (let i = 1; i < points.length && budget > 0; i++) {
+
+  for (let i = 1; i < points.length && budget > 0; i++)
+  {
     const gap = points[i] - points[i - 1];
     if (gap <= 0 || gap > PLAYTIME.MAX_GAP_S * 1000) continue;
     const counted = Math.min(gap, budget);

@@ -239,6 +239,144 @@
   margin-top: 24px;
 }
 
+/* Lime badge for a claim that just went through. */
+.rwc-badge.ok {
+  color: var(--hg-lime);
+  background: rgba(184, 255, 58, 0.08);
+  border-color: rgba(184, 255, 58, 0.25);
+}
+
+.rwc-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 18px;
+  font-size: 12px;
+  margin: 20px 0 0;
+}
+
+.rwc-links:empty {
+  display: none;
+}
+
+/* History: prizes added, claims, prizes taken back */
+.rwh {
+  width: min(100%, 760px);
+  margin: -24px auto 80px;
+}
+
+.rwh-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--hg-card);
+  border: 1px solid var(--hg-line);
+  border-radius: 14px;
+}
+
+.rwh-list .tbl-skel {
+  border-radius: 0;
+}
+
+.rwh-list .tbl-skel + .tbl-skel {
+  border-top: 1px solid var(--hg-line);
+}
+
+.rwh-row {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto 24px;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 18px;
+}
+
+.rwh-row + .rwh-row {
+  border-top: 1px solid var(--hg-line);
+}
+
+.rwh-ico {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  color: var(--hg-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--hg-line);
+}
+
+.rwh-row.allocated .rwh-ico {
+  color: var(--hg-lime);
+  background: rgba(184, 255, 58, 0.08);
+  border-color: rgba(184, 255, 58, 0.22);
+}
+
+.rwh-row.claimed .rwh-ico {
+  color: var(--hg-orange);
+  background: rgba(255, 107, 26, 0.1);
+  border-color: rgba(255, 107, 26, 0.22);
+}
+
+.rwh-title {
+  font-family: var(--hg-tech);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.rwh-sub {
+  font-size: 12px;
+  color: var(--hg-muted);
+  margin: 3px 0 0;
+}
+
+.rwh-amt {
+  font-family: var(--hg-tech);
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin: 0;
+}
+
+.rwh-amt small {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hg-muted);
+  margin-left: 5px;
+}
+
+.rwh-row.allocated .rwh-amt {
+  color: var(--hg-lime);
+}
+
+.rwh-row.removed .rwh-amt {
+  color: var(--hg-muted);
+}
+
+.rwh-tx {
+  display: flex;
+  justify-content: center;
+  color: var(--hg-faint);
+}
+
+.rwh-tx:hover,
+.rwh-tx:focus-visible {
+  color: var(--hg-text);
+}
+
+.rwh-msg {
+  font-size: 13px;
+  color: var(--hg-muted);
+  text-align: center;
+  margin: 0;
+}
+
 @media (max-width: 520px) {
   .rwc {
     padding: 22px;
@@ -246,5 +384,16 @@
 
   .rwc-status {
     padding: 36px 22px;
+  }
+
+  .rwh-row {
+    grid-template-columns: 32px minmax(0, 1fr) auto 18px;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .rwh-ico {
+    width: 32px;
+    height: 32px;
   }
 }
