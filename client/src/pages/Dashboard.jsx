@@ -84,6 +84,18 @@ const QUESTS = [
 
 const GAMES = [
   {
+    id: "mad_scientist",
+    title: "Mad Scientist",
+    description: "Blast through hazmat guards and drones, unlock 10 crazy guns, and take on daily Bitcoin Block Raids.",
+    entryFee: 0.000006,
+    image: "/game_assets/madScientistBanner.jpg",
+    logo: "/game_assets/madScientistLogo.jpg",
+    category: "Shooter",
+    accent: "#9be15d",
+    status: "active",
+    difficulty: "Medium",
+  },
+  {
     id: "pixel_fighter",
     title: "Pixel Fighters",
     description: "Pick a fighter and take on the CPU. Best of three, every match replayed and saved on chain.",

@@ -49,6 +49,7 @@ games/<game-name>/
 | --- | --- |
 | `moto-rush` | `/game/moto_rush` |
 | `pixel-fighter` | `/game/pixel_fighter` |
+| `mad-scientist` | `/game/mad_scientist` |
 | `candy-cascade` | `/game/candy_cascade` |
 | `proof-of-patience` | `/game/proof_of_patience` |
 | `fruit-ninja` | `/game/max_fruitninja` |
@@ -59,7 +60,7 @@ games/<game-name>/
 
 To add a game, create a folder with that shape, register its page in `client/src/App.jsx`, and add it to `GAMES` in `client/src/pages/Dashboard.jsx`.
 
-Space Huggers, Candy Cascade, Moto Rush and Pixel Fighters are standalone games served from `client/public/` and embedded in an iframe by their page.
+Space Huggers, Candy Cascade, Moto Rush, Pixel Fighters and Mad Scientist are standalone games served from `client/public/` and embedded in an iframe by their page.
 
 ### Naming conventions
 
@@ -196,6 +197,43 @@ The game build and `pixelFighterEngine.js` both carry the engine's fingerprint (
 
 In `contract/.env`, set `SIGNER_ADDRESS` to the address of the backend's `SERVER_PRIVATE_KEY`, and optionally `PIXEL_FIGHTER_SUBMISSION_FEE_ETH` (default `0.000008`). Run `npm run deploy:pixel` in `contract/`. Then put the new address in `ECOSYSTEM_CONTRACTS.pixel_fighter` in `backend/config/constants.js`, and in `VITE_PIXEL_FIGHTER_CONTRACT` in `client/.env`.
 
+## Mad Scientist
+
+A side-scrolling run-and-gun: the mad scientist fights hazmat guards and drones wave by wave through two lab zones, collecting potions to unlock 10 guns. **Bitcoin Block Raids** are daily runs whose guard lineup is seeded by a Bitcoin block hash read through Hemi's hVM. Its source is the `mad-scientist/` folder of [Nabilislam722/Web3-Games](https://github.com/Nabilislam722/Web3-Games) (plain JavaScript and WebGL, no build step); its README has the controls and gameplay.
+
+`npm run build:hairgames -- <path to this repo>` in that folder copies the game into `client/public/mad-scientist/`: the page, styles, code and only the art the game loads (about 10 MB of the pack's 113 MB).
+
+`client/src/games/mad-scientist/MadScientistPage.jsx` loads it with `?hairgames&chain` (`?hairgames` alone without a contract) and handles the wallet, the transactions and the result box, like Pixel Fighters. The game and the page talk through `postMessage`; the protocol is in the game's `js/hairgames.js`. In HairGames the game hides its own wallet and *Submit to Hemi* button (the standalone game's raid leaderboard, `MadScientistArena`). Block Raids still play on their Bitcoin seed, and their raid number is saved with the run.
+
+On a phone held upright, the game shows the whole scene at the top with the touch controls on a deck below it; a rotate button (next to the sound button, and in the pause menu) turns the landscape game on its side instead, for phones with rotation locked. The page's own boxes (starting and saving a run) stay upright.
+
+### On-chain saves and checks
+
+Runs live in the `MadScientist` contract. Without `VITE_MAD_SCIENTIST_CONTRACT`, the page runs the game as free play and no HP is paid.
+
+1. When the player presses Play, Retry or Play Raid, the game asks the page to start the run, which sends `startRun()`. A new start replaces any open run, so a run quit from the pause menu is simply never saved.
+2. The page sends the start transaction to `POST /api/mad-scientist/session`, which checks it (sender, contract, call) even while it's pending. Each start transaction gets one session.
+3. When the scientist dies, the game hands the run's result to the page, which sends it to `POST /api/mad-scientist/verify`: score, kills, sector, wave, waves reached, time played (pauses not counted), raid number and gun.
+4. The server can't replay a run, so `checkRun` (`backend/services/madScientist.js`) checks the result is possible under the game's rules, and refuses it for good (logged as `mad_impossible_run`) if not:
+   - **Kills:** no more than the waves reached can bring. Each wave spends a budget of 4.5 + 1.7 per wave so far + 2 per sector, and a guard costs at least 1.
+   - **Score:** at least 100 per kill (the cheapest guard), and at most what those kills can make with the best guard met by then, an unbroken combo from the first kill (×4 at most), every possible elite (3×) and every wave-clear bonus.
+   - **Time:** at least 2 seconds per wave; between 3 seconds and 3 hours in all.
+   - **Consistency:** sector, wave and waves reached agree; the gun is one of the 10.
+5. The server signs the result, bound to the run (which must be mined and still open). The player submits `submitRun(...)`; the contract checks the signature and refuses a run shorter than the time since it was opened, so a longer claimed run costs real waiting. The page waits for the chain's clock (`submitAfter`) first.
+6. `POST /api/points/add` reads the `RunCompleted` event and pays its score as HP.
+
+These checks stop results the game can't produce, not every cheat: someone who scripts the browser can still report a possible result.
+
+**Hair Points:** the score × 0.1 (`GAME_HP.SCALE.mad_scientist`), at most 3,000 HP a run, before the NFT multiplier. A run that ends by wave 4 can't reach the cap: the most its kills can score there is about 16,000 points.
+
+### Changing the game
+
+Make the change in the Web3-Games repo, then `npm run build:hairgames -- <path to this repo>` in `mad-scientist/`, and commit `client/public/mad-scientist/` here. Restart `npm run dev` afterwards: a running Vite dev server doesn't pick up the replaced files. A change to scoring, enemies or waves (`js/data.js`, `js/game.js`) must be matched in `checkRun`'s rules in `backend/services/madScientist.js`, or real runs may be refused; deploy the client and the backend together.
+
+### Deploying the contract
+
+In `contract/.env`, set `SIGNER_ADDRESS` to the address of the backend's `SERVER_PRIVATE_KEY`, and optionally `MAD_SCIENTIST_SUBMISSION_FEE_ETH` (default `0.000006`). Run `npm run deploy:mad` in `contract/`. Then put the new address in `ECOSYSTEM_CONTRACTS.mad_scientist` in `backend/config/constants.js`, and in `VITE_MAD_SCIENTIST_CONTRACT` in `client/.env`.
+
 ## HP per play
 
 `POST /api/points/add` turns the score in a confirmed transaction into HP, then applies the player's NFT multiplier:
@@ -212,6 +250,7 @@ In `contract/.env`, set `SIGNER_ADDRESS` to the address of the backend's `SERVER
 | Candy Cascade (`candy_cascade`) | scale 0.2, paid on improvement over your best | about 11,000 on chain for a 3-star clear, 2,200 HP |
 | Space Huggers (`space_huggers`) | scale 0.3 | about 9,750 on chain for a full level from level 10 on, 2,925 HP |
 | Pixel Fighters (`pixel_fighter`) | a fixed amount per finished match by CPU level (its own cap) | 5,000 Easy, 7,000 Normal, 7,500 Hard |
+| Mad Scientist (`mad_scientist`) | scale 0.1 | 30,000 or more on chain, 3,000 HP |
 | Max Prø Fishing (`fishing_party`) | points in the game, stops at 3,000 | 3,000 |
 | Max Fruit Slicer (`fruit_ninja`) | points in the game, stops at 3,000 | 3,000 |
 | Void Striker (`default_legacy`) | points in the game, stops at 3,000 | 3,000 |
@@ -236,6 +275,7 @@ NFTs from the collections in `CollectionConfig` raise a player's HP multiplier (
 - Contracts and the NFT indexer: `npm test` in `contract/` (runs against a local Hardhat chain, including an end-to-end Candy Cascade test that replays real games).
 - Candy Cascade rules: `npm test` in the [candy-Cascade](https://github.com/Nabilislam722/candy-Cascade) repo.
 - Pixel Fighters replay and scoring: `npm test` in the pixel-fighter repo (`tests/unit/hairgames.test.ts`). The `PixelFighter` contract has its own test in `contract/test/`.
+- Mad Scientist: `contract/test/MadScientist.test.cjs` tests the `MadScientist` contract with the backend's own signing, and the backend's result checks (`checkRun`).
 
 ## Bans and suspicious activity
 
@@ -267,6 +307,10 @@ NFTs from the collections in `CollectionConfig` raise a player's HP multiplier (
 | `moto_foreign_start` | Asked for a ride session with a transaction that doesn't start that level for that wallet |
 | `moto_locked_bike` | Rode a bike the wallet's stars haven't unlocked |
 | `moto_venom_without_nft` | Rode the #27 Venom without holding a Venom NFT |
+| `mad_impossible_run` | A Mad Scientist result the game can't produce (`checkRun`) |
+| `mad_start_reused` | A Mad Scientist run start reused for a different wallet |
+| `mad_foreign_start` | Asked for a Mad Scientist run with a transaction that doesn't start one for that wallet |
+| `claimed_foreign_run` | Claimed HP for a Mad Scientist run another wallet played |
 
 **Managing bans.** Run the admin script from the repo root on the server:
 
@@ -292,6 +336,7 @@ Frontend (`client/.env`):
 | `VITE_CANDY_CASCADE_CONTRACT` | CandyCascade contract. Without it, the game runs in local play with nothing saved on chain |
 | `VITE_MOTO_RUSH_CONTRACT` | MotoRush contract. With it, levels and stars are saved on chain and each level can be completed once; without it, Moto Rush is free play with progress kept in the browser |
 | `VITE_PIXEL_FIGHTER_CONTRACT` | PixelFighter contract. With it, every match is started and saved on chain and earns HP; without it, Pixel Fighters is free play |
+| `VITE_MAD_SCIENTIST_CONTRACT` | MadScientist contract. With it, every run is started and saved on chain and earns HP; without it, Mad Scientist is free play |
 | `VITE_VENOM_CONTRACT` | Venom NFT contract (`nft/`). Only Venom holders can ride the #27 Venom in Moto Rush; without it, the Venom stays locked for everyone |
 
 Backend (`.env` in the directory you start the backend from):
@@ -314,8 +359,9 @@ Contracts (`contract/.env`):
 | Variable | Purpose |
 | --- | --- |
 | `DEPLOYER_PRIVATE_KEY` | Deploys contracts to Hemi (Hardhat also expects a valid key when running tests) |
-| `SIGNER_ADDRESS` | Address of the backend's `SERVER_PRIVATE_KEY`, set as the trusted signer when deploying CandyCascade, MotoRush and PixelFighter |
+| `SIGNER_ADDRESS` | Address of the backend's `SERVER_PRIVATE_KEY`, set as the trusted signer when deploying CandyCascade, MotoRush, PixelFighter and MadScientist |
 | `MOTO_SUBMISSION_FEE_ETH` | Optional: the fee to save a Moto Rush level, in ETH (default `0.000008`) |
 | `PIXEL_FIGHTER_SUBMISSION_FEE_ETH` | Optional: the fee to save a Pixel Fighters match, in ETH (default `0.000008`) |
+| `MAD_SCIENTIST_SUBMISSION_FEE_ETH` | Optional: the fee to save a Mad Scientist run, in ETH (default `0.000006`) |
 
 Never commit `.env` files. They are already in `.gitignore`.

@@ -19,6 +19,7 @@ import ProofOfPatiencePage from "@/games/proof-of-patience/ProofOfPatiencePage";
 import CandyCascadePage from "@/games/candy-cascade/CandyCascadePage";
 import MotoRushPage from "@/games/moto-rush/MotoRushPage";
 import PixelFighterPage from "@/games/pixel-fighter/PixelFighterPage";
+import MadScientistPage from "@/games/mad-scientist/MadScientistPage";
 
 function Router() {
   return (
@@ -35,6 +36,7 @@ function Router() {
         <Route path="/game/candy_cascade" component={CandyCascadePage} />
         <Route path="/game/moto_rush" component={MotoRushPage} />
         <Route path="/game/pixel_fighter" component={PixelFighterPage} />
+        <Route path="/game/mad_scientist" component={MadScientistPage} />
         <Route path="/leaderboard" component={Leaderboard} />
         <Route path="/profile" component={Profile} />
         <Route path="/eventrank" component={EventRank} />

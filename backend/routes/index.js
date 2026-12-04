@@ -31,6 +31,11 @@ import {
     verifyPixelMatch,
 } from "../controllers/pixelFighterController.js";
 
+import {
+    startMadSession,
+    verifyMadRun,
+} from "../controllers/madScientistController.js";
+
 import { getBanStatus, rejectBanned } from "../services/moderation.js";
 
 import {
@@ -72,6 +77,8 @@ router.post("/moto-rush/session", rejectBanned, startMotoSession);
 router.post("/moto-rush/verify", rejectBanned, verifyMotoRide);
 router.post("/pixel-fighter/session", rejectBanned, startPixelSession);
 router.post("/pixel-fighter/verify", rejectBanned, verifyPixelMatch);
+router.post("/mad-scientist/session", rejectBanned, startMadSession);
+router.post("/mad-scientist/verify", rejectBanned, verifyMadRun);
 
 // Points Management
 router.post("/points/verify", rejectBanned, verifyPoints);

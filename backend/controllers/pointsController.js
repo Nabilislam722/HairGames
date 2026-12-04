@@ -15,6 +15,7 @@ import { provider, getServerWallet } from "../config/provider.js";
 import { findLevelCleared } from "../services/candyCascade.js";
 import { STAR_HP, findLevelCompleted, multiplierReasons as motoMultiplierReasons } from "../services/motoRush.js";
 import { findMatchCompleted } from "../services/pixelFighter.js";
+import { findRunCompleted } from "../services/madScientist.js";
 import { nft } from "../services/nft.js";
 import { logSuspicious } from "../services/moderation.js";
 import { Award } from "lucide-react";
@@ -223,6 +224,20 @@ export const addPoints = async (req, res) => {
       }
       onChainScore = Number(completed.score);
 
+    } else if (gameId === "mad_scientist") {
+      // The score in the event is the one the backend checked (checkRun) and signed.
+      const completed = findRunCompleted(receipt, targetAddress);
+      if (!completed) {
+        return res.status(400).json({ error: 'Transaction did not save a Mad Scientist run' });
+      }
+      if (completed.player.toLowerCase() !== wallet.toLowerCase()) {
+        logSuspicious(req, wallet, "claimed_foreign_run", "Tried to claim HP for a Mad Scientist run another wallet played", {
+          txHash, player: completed.player,
+        });
+        return res.status(400).json({ error: 'Run was played by a different wallet' });
+      }
+      onChainScore = Number(completed.score);
+
     } else {
       const SELECTOR_16 = ethers.id("submitGuess(uint16)").slice(0, 10);
       const SELECTOR_256 = ethers.id("submitGuess(uint256)").slice(0, 10);
@@ -238,7 +253,7 @@ export const addPoints = async (req, res) => {
       }
     }
 
-    const scoreFromEvent = gameId === "candy_cascade" || gameId === "moto_rush" || gameId === "pixel_fighter";
+    const scoreFromEvent = ["candy_cascade", "moto_rush", "pixel_fighter", "mad_scientist"].includes(gameId);
     if (gameId !== "racing_game" && !scoreFromEvent && onChainScore !== pointsRequested) {
       logSuspicious(req, wallet, "score_mismatch", "Claimed a different score than the transaction recorded", {
         txHash, gameId, onChainScore, claimed: pointsRequested,
