@@ -20,6 +20,16 @@ const params = new URLSearchParams(location.search);
 export const HAIRGAMES = params.has('hairgames') && window.parent !== window;
 export const CHAIN = HAIRGAMES && params.has('chain');
 
+/**
+ * In HairGames the score is the run's Hair Points: every kill scores a flat 100 (elites and combos
+ * don't change it), clearing a wave still adds 100 × its number, and the score stops at 3,000,
+ * HairGames' most per play. The HairGames backend checks the score against the same rule (checkRun
+ * in backend/services/madScientist.js), so change both together. Outside HairGames KILL_SCORE is
+ * null and a kill scores the guard's points × elite × combo as usual.
+ */
+export const KILL_SCORE = HAIRGAMES ? 100 : null;
+export const SCORE_CAP = HAIRGAMES ? 3000 : Infinity;
+
 const pending = new Map();
 let nextRequest = 0;
 

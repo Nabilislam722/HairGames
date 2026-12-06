@@ -340,9 +340,11 @@ export class UI {
     else bump($('.profile'));
   }
 
-  updateScore(s) {
+  /** `capped`: the score reached its most (only in HairGames, js/hairgames.js). */
+  updateScore(s, capped = false) {
     const el = $('#score');
     el.textContent = s.toLocaleString();
+    el.previousElementSibling.textContent = capped ? 'MAX' : 'SCORE';
     if (s) bump(el);
   }
 
@@ -374,7 +376,8 @@ export class UI {
       num.textContent = n;
       bump(num);
     }
-    $('#comboMult').textContent = mult > 1 ? `×${mult}` : '';
+    // In HairGames a kill scores a flat 100, so the combo has no multiplier to show.
+    $('#comboMult').textContent = mult > 1 && !HAIRGAMES ? `×${mult}` : '';
     $('#comboBar').style.transform = `scaleX(${frac})`;
   }
 

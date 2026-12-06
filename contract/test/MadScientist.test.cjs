@@ -17,7 +17,7 @@ describe("MadScientist", () => {
 
     await expect(c.connect(player).startRun()).to.emit(c, "RunStarted").withArgs(player.address, 1);
 
-    const result = { score: 2450, kills: 14, wave: 3, durationMs: 61500, raidId: 6412 };
+    const result = { score: 245, kills: 14, wave: 3, durationMs: 61500, raidId: 6412 };
     const sign = (r, runId = 1) => signRunResult(signer, { player: player.address, runId, result: r, sessionId, contract, chainId });
     const sig = await sign(result);
 
@@ -32,12 +32,12 @@ describe("MadScientist", () => {
     await expect(c.connect(other).submitRun(result, sessionId, sig, { value: fee })).to.be.revertedWith("MadScientist: no open run");
 
     await expect(c.connect(player).submitRun(result, sessionId, sig, { value: fee }))
-      .to.emit(c, "RunCompleted").withArgs(player.address, 1, 2450, 14, 3, 61500, 6412, sessionId);
+      .to.emit(c, "RunCompleted").withArgs(player.address, 1, 245, 14, 3, 61500, 6412, sessionId);
     await expect(c.connect(player).submitRun(result, sessionId, sig, { value: fee })).to.be.revertedWith("MadScientist: no open run");
 
     const s = await c.stats(player.address);
-    expect(s.runs).to.equal(1); expect(s.bestScore).to.equal(2450); expect(s.bestWave).to.equal(3);
-    expect(s.totalScore).to.equal(2450); expect(s.totalKills).to.equal(14);
+    expect(s.runs).to.equal(1); expect(s.bestScore).to.equal(245); expect(s.bestWave).to.equal(3);
+    expect(s.totalScore).to.equal(245); expect(s.totalKills).to.equal(14);
 
     // A signature for run 1 can't be used on run 2.
     await c.connect(player).startRun();
@@ -58,27 +58,33 @@ describe("MadScientist", () => {
 });
 
 describe("Mad Scientist result checks (backend/services/madScientist.js)", () => {
-  // A run that died early in wave 3 of sector 1: 14 kills, all of them possible.
-  const run = { score: 2450, kills: 14, sector: 1, wave: 3, globalWave: 3, durationMs: 61500, raidId: 0, weapon: 1 };
+  // In HairGames every kill scores 100 and clearing a wave adds 100 × its number. This run died in
+  // wave 3 of sector 1 with 14 kills, after clearing waves 1 and 2: 1,400 + 100 + 200 = 1,700, which
+  // is also its HP.
+  const run = { score: 1700, kills: 14, sector: 1, wave: 3, globalWave: 3, durationMs: 61500, raidId: 0, weapon: 1 };
 
   it("accepts runs the game can produce", async () => {
-    const { checkRun, maxScore, maxKills } = await service();
+    const { checkRun, possibleScores, maxKills, MAX_SCORE } = await service();
+    expect(possibleScores(14, 3)).to.deep.equal([1700, 2000]);
     expect(checkRun(run)).to.deep.equal({ ok: true, result: run });
-    // Died in the intro of sector 2, before its first wave: the game reports wave 1 and 5 waves.
-    expect(checkRun({ ...run, sector: 2, wave: 1, globalWave: 5, kills: 30, score: 9000 }).ok).to.equal(true);
-    // The highest score the kills and waves allow, and the most kills the waves allow.
-    const kills = maxKills(10);
-    expect(checkRun({ ...run, sector: 2, wave: 5, globalWave: 10, kills, score: maxScore(kills, 10), durationMs: 300000 }).ok).to.equal(true);
+    // Died between waves, after clearing wave 3: its bonus counts too.
+    expect(checkRun({ ...run, score: 2000 }).ok).to.equal(true);
+    // Died in the intro of sector 2, before its first wave: the game reports wave 1 and 5 waves, all cleared.
+    expect(checkRun({ ...run, sector: 2, wave: 1, globalWave: 5, kills: 12, score: 1200 + 1500 }).ok).to.equal(true);
+    // A long run stops at the 3,000 cap.
+    expect(checkRun({ ...run, sector: 2, wave: 5, globalWave: 10, kills: maxKills(10), score: MAX_SCORE, durationMs: 300000 }).ok).to.equal(true);
     // Extra fields from the game are ignored.
     expect(checkRun({ ...run, potions: 9 }).result).to.deep.equal(run);
   });
 
   it("refuses runs the game can't produce", async () => {
-    const { checkRun, maxScore, maxKills } = await service();
+    const { checkRun, maxKills } = await service();
     const reason = (r) => checkRun(r).reason;
-    expect(reason({ ...run, kills: maxKills(3) + 1, score: 200000 })).to.equal("more kills than those waves have guards");
-    expect(reason({ ...run, score: run.kills * 100 - 1 })).to.equal("score too low for the kills");
-    expect(reason({ ...run, score: maxScore(run.kills, run.globalWave) + 1 })).to.equal("score higher than those kills can make");
+    expect(reason({ ...run, kills: maxKills(3) + 1, score: 2200 })).to.equal("more kills than those waves have guards");
+    expect(reason({ ...run, sector: 2, wave: 5, globalWave: 10, kills: 100, score: 3001, durationMs: 300000 })).to.equal("score above the game's 3,000 cap");
+    expect(reason({ ...run, score: 1750 })).to.equal("score doesn't match the kills and waves cleared");
+    expect(reason({ ...run, score: 1600 })).to.equal("score doesn't match the kills and waves cleared");
+    expect(reason({ ...run, kills: 15 })).to.equal("score doesn't match the kills and waves cleared");
     expect(reason({ ...run, sector: 2, wave: 5, globalWave: 10, durationMs: 17999 })).to.equal("more waves than the time played allows");
     expect(reason({ ...run, sector: 2, wave: 3, globalWave: 7 })).to.equal("sector, wave and waves reached disagree");
     expect(reason({ ...run, wave: 6, globalWave: 6 })).to.equal("sector or wave out of range");
@@ -86,15 +92,17 @@ describe("Mad Scientist result checks (backend/services/madScientist.js)", () =>
     expect(reason({ ...run, durationMs: 4 * 60 * 60 * 1000 })).to.equal("run length out of range");
     expect(reason({ ...run, weapon: 11 })).to.equal("unknown gun");
     expect(reason({ ...run, raidId: 2 ** 32 })).to.equal("unknown raid");
-    expect(reason({ ...run, score: 2450.5 })).to.equal("score is not a whole number");
+    expect(reason({ ...run, score: 1700.5 })).to.equal("score is not a whole number");
     expect(reason({ ...run, kills: -1 })).to.equal("kills is not a whole number");
     expect(reason({ ...run, kills: "14" })).to.equal("kills is not a whole number");
     expect(reason(null)).to.equal("score is not a whole number");
   });
 
-  it("keeps an early death's score low", async () => {
-    // A run that reaches wave 4 can't reach the 3,000 HP cap (a 30,000 score) at scale 0.1.
-    const { maxScore, maxKills } = await service();
-    expect(maxScore(maxKills(4), 4)).to.be.lessThan(30000);
+  it("pays 100 HP a kill, up to 3,000 a run", async () => {
+    const { possibleScores } = await service();
+    // Died in wave 1 with 5 kills: 500 HP, or 600 if the wave was cleared first.
+    expect(possibleScores(5, 1)).to.deep.equal([500, 600]);
+    // 30 kills over 4 cleared waves would be 3,000 + 1,000: the run stops at 3,000.
+    expect(possibleScores(30, 4)[1]).to.equal(3000);
   });
 });

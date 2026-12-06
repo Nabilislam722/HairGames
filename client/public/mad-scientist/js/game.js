@@ -8,6 +8,7 @@ import {
   GROUND_Y, VIEW_H, WEAPONS, WEAPON_BY_KEY, ENEMIES, ENEMY_UNLOCK, WAVES_PER_SECTOR, ZONES, raidSetup,
 } from './data.js';
 import { clamp, rand, randInt, chance, damp, lerp, ease, wobble, segmentHitsBox, seededRng } from './util.js';
+import { KILL_SCORE, SCORE_CAP } from './hairgames.js';
 
 const PANEL_W = 3257 * (VIEW_H / 799);
 
@@ -416,8 +417,8 @@ export class Game {
   comboMult() { return Math.min(4, 1 + Math.floor(this.combo / 5) * 0.5); }
 
   addScore(n) {
-    this.score += n;
-    this.ui.updateScore(this.score);
+    this.score = Math.min(SCORE_CAP, this.score + n);
+    this.ui.updateScore(this.score, this.score >= SCORE_CAP);
   }
 
   /** `aim` is the gun's elevation in degrees (positive = up). */
@@ -784,7 +785,8 @@ export class Game {
     this.comboT = 2.8;
     this.bestCombo = Math.max(this.bestCombo, this.combo);
     const mult = this.comboMult();
-    this.addScore(Math.round(e.def.score * (e.elite ? 3 : 1) * mult));
+    // In HairGames every kill scores a flat 100 (js/hairgames.js).
+    this.addScore(KILL_SCORE ?? Math.round(e.def.score * (e.elite ? 3 : 1) * mult));
     this.ui.updateCombo(this.combo, mult, 1);
 
     const cy = e.y - e.m.top * e.scale * 0.5;

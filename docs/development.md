@@ -216,7 +216,7 @@ Runs live in the `MadScientist` contract. Without `VITE_MAD_SCIENTIST_CONTRACT`,
 3. When the scientist dies, the game hands the run's result to the page, which sends it to `POST /api/mad-scientist/verify`: score, kills, sector, wave, waves reached, time played (pauses not counted), raid number and gun.
 4. The server can't replay a run, so `checkRun` (`backend/services/madScientist.js`) checks the result is possible under the game's rules, and refuses it for good (logged as `mad_impossible_run`) if not:
    - **Kills:** no more than the waves reached can bring. Each wave spends a budget of 4.5 + 1.7 per wave so far + 2 per sector, and a guard costs at least 1.
-   - **Score:** at least 100 per kill (the cheapest guard), and at most what those kills can make with the best guard met by then, an unbroken combo from the first kill (×4 at most), every possible elite (3×) and every wave-clear bonus.
+   - **Score:** exactly 100 per kill plus the bonus of every wave cleared (the last wave reached may or may not be cleared), stopped at 3,000.
    - **Time:** at least 2 seconds per wave; between 3 seconds and 3 hours in all.
    - **Consistency:** sector, wave and waves reached agree; the gun is one of the 10.
 5. The server signs the result, bound to the run (which must be mined and still open). The player submits `submitRun(...)`; the contract checks the signature and refuses a run shorter than the time since it was opened, so a longer claimed run costs real waiting. The page waits for the chain's clock (`submitAfter`) first.
@@ -224,7 +224,7 @@ Runs live in the `MadScientist` contract. Without `VITE_MAD_SCIENTIST_CONTRACT`,
 
 These checks stop results the game can't produce, not every cheat: someone who scripts the browser can still report a possible result.
 
-**Hair Points:** the score × 0.1 (`GAME_HP.SCALE.mad_scientist`), at most 3,000 HP a run, before the NFT multiplier. A run that ends by wave 4 can't reach the cap: the most its kills can score there is about 16,000 points.
+**Hair Points:** the score is the HP, before the NFT multiplier. In HairGames every kill scores a flat **100** (elites and combos don't change it, so the combo shows no multiplier), clearing a wave adds 100 × its number in the sector (100 to 500), and the score stops at **3,000**, HairGames' most per play, with the score box showing MAX (`KILL_SCORE` and `SCORE_CAP` in the game's `js/hairgames.js`; `GAME_HP.SCALE.mad_scientist` is 1). A run reaches the cap at about 25 kills: a good run makes it by wave 4.
 
 ### Changing the game
 
@@ -250,7 +250,7 @@ In `contract/.env`, set `SIGNER_ADDRESS` to the address of the backend's `SERVER
 | Candy Cascade (`candy_cascade`) | scale 0.2, paid on improvement over your best | about 11,000 on chain for a 3-star clear, 2,200 HP |
 | Space Huggers (`space_huggers`) | scale 0.3 | about 9,750 on chain for a full level from level 10 on, 2,925 HP |
 | Pixel Fighters (`pixel_fighter`) | a fixed amount per finished match by CPU level (its own cap) | 5,000 Easy, 7,000 Normal, 7,500 Hard |
-| Mad Scientist (`mad_scientist`) | scale 0.1 | 30,000 or more on chain, 3,000 HP |
+| Mad Scientist (`mad_scientist`) | 100 a kill plus wave bonuses, stops at 3,000; the server checks it exactly | 3,000 |
 | Max Prø Fishing (`fishing_party`) | points in the game, stops at 3,000 | 3,000 |
 | Max Fruit Slicer (`fruit_ninja`) | points in the game, stops at 3,000 | 3,000 |
 | Void Striker (`default_legacy`) | points in the game, stops at 3,000 | 3,000 |

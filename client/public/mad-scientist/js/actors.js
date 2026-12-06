@@ -254,7 +254,8 @@ export class Hero extends Actor {
     if (jump) this.jumpBuffer = 0.13;
     this.jumpBuffer -= dt;
     this.coyote = this.grounded ? 0.09 : this.coyote - dt;
-    if (this.jumpBuffer > 0 && this.coyote > 0) {
+    // Not when dead: a jump pressed just before the fatal hit is still buffered.
+    if (!this.dead && this.jumpBuffer > 0 && this.coyote > 0) {
       this.vy = -1120;
       this.grounded = false;
       this.coyote = this.jumpBuffer = 0;
@@ -275,7 +276,8 @@ export class Hero extends Actor {
         this.squash.kick(Math.min(7, impact / 150));
         g.particles.dust(this.x, GROUND_Y, 8, 140);
         g.sfx('land');
-        this.state.set(0, Math.abs(this.vx) > 40 ? 'Walk' : 'Idle', { loop: true, mix: 0.12 });
+        // A hero who died in the air keeps the death animation when it lands.
+        if (!this.dead) this.state.set(0, Math.abs(this.vx) > 40 ? 'Walk' : 'Idle', { loop: true, mix: 0.12 });
       }
     }
 

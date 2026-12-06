@@ -41,6 +41,6 @@ export const GAME_HP = {
     candy_cascade: 0.2,     // a 3-star clear scores about 11,000
     space_huggers: 0.3,     // a full level from level 10 on scores about 9,750
     pixel_fighter: 1,       // the score is the HP: a fixed 5,000 / 7,000 / 7,500 per finished match
-    mad_scientist: 0.1,     // a strong run scores 20,000–30,000; 30,000 and up pays the 3,000 cap
+    mad_scientist: 1,       // the score is the HP: in HairGames 100 a kill plus wave bonuses, stopped at 3,000
   },
 };

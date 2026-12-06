@@ -8,7 +8,6 @@ const HP_SCALE = {
   proof_of_patience: 0.2,
   candy_cascade: 0.2,
   space_huggers: 0.3,
-  mad_scientist: 0.1,
 };
 
 export const hpForScore = (gameId, score) =>
